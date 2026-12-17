@@ -29,6 +29,8 @@ import { cursorTranscriptComposerId, deleteCursorTranscriptEstimates, deleteLoca
 import type { ProgressInfo } from '../progress.js'
 import { JsonlFileReader, readJsonlHead } from '../jsonl.js'
 import { backfillSessionTitles, cachedSessionTitles, sessionTitleSignature, titleFromMetadata, type TitleSnapshot, type Titles } from './session-titles.js'
+import { antigravityRootDir, readAntigravitySummaryDb, resolveAntigravityCwds } from './antigravity-metadata.js'
+import { NEXT_UPDATED_AT } from '../db/record-version.js'
 
 interface ParseResult {
   parsedCount: number
@@ -1641,8 +1643,11 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
  * cwd never reaches peers and cross-device project stats stay broken (issue #12).
  */
 export function backfillCwd(db: Database.Database, filterTool?: string): void {
+  if (!filterTool || filterTool === 'antigravity') {
+    backfillAntigravityCwd(db)
+  }
   const staleFiles = db.prepare(
-    `SELECT DISTINCT source_file FROM records WHERE cwd = '' AND ${LOCAL_RECORDS_WHERE} ${filterTool ? 'AND tool = ?' : ''}`
+    `SELECT DISTINCT source_file FROM records WHERE cwd = '' AND ${LOCAL_RECORDS_WHERE} AND tool != 'antigravity' ${filterTool ? 'AND tool = ?' : ''}`
   ).all(...(filterTool ? [filterTool] : [])) as { source_file: string }[]
   const updateStmt = db.prepare(
     `UPDATE records SET cwd = ?, updated_at = ? WHERE source_file = ? AND cwd = ''`
@@ -1665,6 +1670,49 @@ export function backfillCwd(db: Database.Database, filterTool?: string): void {
     finally { if (fd !== undefined) closeSync(fd) }
   }
   if (updates.length) db.transaction(() => { for (const update of updates) updateStmt.run(...update) }).immediate()
+}
+
+function backfillAntigravityCwd(db: Database.Database): void {
+  const rows = db.prepare(
+    `SELECT DISTINCT source_file, session_id FROM records WHERE tool = 'antigravity' AND cwd = '' AND ${LOCAL_RECORDS_WHERE}`
+  ).all() as Array<{ source_file: string; session_id: string }>
+  if (rows.length === 0) return
+
+  const byRoot = new Map<string, Array<{ source_file: string; session_id: string }>>()
+  for (const row of rows) {
+    const root = antigravityRootDir(row.source_file)
+    const group = byRoot.get(root)
+    if (group) group.push(row)
+    else byRoot.set(root, [row])
+  }
+
+  const updates: Array<[string, number, string, string]> = []
+  const now = Date.now()
+  for (const [root, rootRows] of byRoot) {
+    const summaryDb = join(root, 'conversation_summaries.db')
+    if (!existsSync(summaryDb)) continue
+    let cwds: Record<string, string>
+    try {
+      cwds = resolveAntigravityCwds(readAntigravitySummaryDb(summaryDb))
+    } catch {
+      continue
+    }
+    for (const row of rootRows) {
+      const cwd = cwds[row.session_id]
+      if (cwd) updates.push([cwd, now, row.source_file, row.session_id])
+    }
+  }
+  if (updates.length === 0) return
+
+  const updateStmt = db.prepare(
+    `UPDATE records SET cwd = ?, updated_at = ${NEXT_UPDATED_AT}
+     WHERE tool = 'antigravity' AND source_file = ? AND session_id = ? AND cwd = '' AND ${LOCAL_RECORDS_WHERE}`
+  )
+  db.transaction(() => {
+    for (const [cwd, ts, sourceFile, sessionId] of updates) {
+      updateStmt.run(cwd, ts, sourceFile, sessionId)
+    }
+  }).immediate()
 }
 
 export function backfillHermesSourceFiles(db: Database.Database): void {

@@ -1,8 +1,9 @@
 import Database from 'better-sqlite3'
-import { createReadStream, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { NEXT_UPDATED_AT } from '../db/record-version.js'
+import { antigravityRootDir, readAntigravityAnnotationTitle, readAntigravitySummaryTitles } from './antigravity-metadata.js'
 
 export type Titles = Record<string, string>
 export interface TitleSnapshot { signature: string; titles: Titles }
@@ -107,7 +108,7 @@ export async function backfillSessionTitles(
   const sources = db.prepare(`
     SELECT DISTINCT tool, source_file, session_id FROM records
     WHERE origin = 'local' AND device_instance_id = ?
-      AND tool IN ('codex', 'claude-code', 'opencode', 'kilocode', 'hermes')
+      AND tool IN ('codex', 'claude-code', 'opencode', 'kilocode', 'hermes', 'antigravity')
       ${filterTool ? 'AND tool = ?' : ''}
   `).all(...(filterTool ? [deviceInstanceId, filterTool] : [deviceInstanceId])) as Source[]
   const loaded = new Map<string, Promise<Titles>>()
@@ -163,6 +164,20 @@ export async function backfillSessionTitles(
       const indexed = (await cached(index, () => readClaudeIndex(index)))[id]
       const custom = (await cached(row.source_file, () => readJsonlTitles(row.source_file, 'claude-code')))[id]
       title = custom ?? indexed
+    } else if (row.tool === 'antigravity') {
+      const rootDir = antigravityRootDir(row.source_file)
+      const summaryDb = join(rootDir, 'conversation_summaries.db')
+      const annFile = join(rootDir, 'annotations', `${row.session_id}.pbtxt`)
+      const annTitle = existsSync(annFile)
+        ? (await cached(annFile, () => {
+            const parsed = readAntigravityAnnotationTitle(annFile)
+            return parsed ? { [row.session_id]: parsed } : Object.create(null)
+          }))[row.session_id]
+        : undefined
+      const summaryTitle = existsSync(summaryDb)
+        ? (await cached(summaryDb, () => readAntigravitySummaryTitles(summaryDb, rootDir), true))[row.session_id]
+        : undefined
+      title = annTitle ?? summaryTitle
     } else {
       const file = row.tool === 'hermes' ? row.source_file.split(':session:')[0] : row.source_file
       title = (await cached(file, () => readDatabaseTitles(file, row.tool === 'hermes' ? 'sessions' : 'session'), true))[row.session_id]

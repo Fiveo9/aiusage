@@ -228,12 +228,12 @@ describe('API Server', () => {
   })
 
   it('binds a local model alias to a pricing model', async () => {
-    insertTestRecord(db, { model: 'provider/claude-sonnet-4-6', cost: 0, cost_source: 'unknown' })
+    insertTestRecord(db, { model: 'custom-gateway/sonnet-alias', cost: 0, cost_source: 'unknown' })
     insertTestPrice(db, 'claude-sonnet-4-6')
 
     const before = await fetch(`${baseUrl}/api/pricing`)
     const beforeData = await before.json()
-    expect(beforeData.registry.unresolvedLocalModels).toContain('provider/claude-sonnet-4-6')
+    expect(beforeData.registry.unresolvedLocalModels).toContain('custom-gateway/sonnet-alias')
     expect(beforeData.targets).toEqual(expect.arrayContaining([
       expect.objectContaining({ model: 'claude-sonnet-4-6', origin: 'builtin' }),
     ]))
@@ -241,7 +241,7 @@ describe('API Server', () => {
     const bind = await fetch(`${baseUrl}/api/pricing/alias`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ alias: 'provider/claude-sonnet-4-6', modelKey: 'claude-sonnet-4-6' }),
+      body: JSON.stringify({ alias: 'custom-gateway/sonnet-alias', modelKey: 'claude-sonnet-4-6' }),
     })
     expect(bind.ok).toBe(true)
     const bindData = await bind.json()
@@ -249,43 +249,60 @@ describe('API Server', () => {
 
     const after = await fetch(`${baseUrl}/api/pricing`)
     const afterData = await after.json()
-    expect(afterData.registry.unresolvedLocalModels).not.toContain('provider/claude-sonnet-4-6')
+    expect(afterData.registry.unresolvedLocalModels).not.toContain('custom-gateway/sonnet-alias')
     expect(afterData.localBindings).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        model: 'provider/claude-sonnet-4-6',
+        model: 'custom-gateway/sonnet-alias',
         modelKey: 'claude-sonnet-4-6',
         origin: 'user',
         matchType: 'alias',
       }),
     ]))
     expect(afterData.models[0]).toMatchObject({
-      model: 'provider/claude-sonnet-4-6',
+      model: 'custom-gateway/sonnet-alias',
       isBuiltin: true,
       matchedBy: 'claude-sonnet-4-6',
     })
   })
 
-  it('unbinds a manual local model alias without recalculating costs', async () => {
+  it('automatically resolves relay-prefixed models like provider/claude-sonnet-4-6 without manual binding', async () => {
     insertTestRecord(db, { model: 'provider/claude-sonnet-4-6', cost: 0, cost_source: 'unknown' })
+    insertTestPrice(db, 'claude-sonnet-4-6')
+
+    const response = await fetch(`${baseUrl}/api/pricing`)
+    const data = await response.json()
+    expect(data.registry.unresolvedLocalModels).not.toContain('provider/claude-sonnet-4-6')
+    expect(data.localBindings).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        model: 'provider/claude-sonnet-4-6',
+        modelKey: 'claude-sonnet-4-6',
+        bindingType: 'automatic',
+        hasPrice: true,
+      }),
+    ]))
+  })
+
+  it('unbinds a manual local model alias without recalculating costs', async () => {
+    insertTestRecord(db, { model: 'custom-gateway/sonnet-alias', cost: 0, cost_source: 'unknown' })
     insertTestPrice(db, 'claude-sonnet-4-6')
 
     const bind = await fetch(`${baseUrl}/api/pricing/alias`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ alias: 'provider/claude-sonnet-4-6', modelKey: 'claude-sonnet-4-6' }),
+      body: JSON.stringify({ alias: 'custom-gateway/sonnet-alias', modelKey: 'claude-sonnet-4-6' }),
     })
     expect(bind.ok).toBe(true)
 
-    const unbind = await fetch(`${baseUrl}/api/pricing/alias?alias=${encodeURIComponent('provider/claude-sonnet-4-6')}`, { method: 'DELETE' })
+    const unbind = await fetch(`${baseUrl}/api/pricing/alias?alias=${encodeURIComponent('custom-gateway/sonnet-alias')}`, { method: 'DELETE' })
     expect(unbind.ok).toBe(true)
     expect(await unbind.json()).toMatchObject({ ok: true, needsRecalc: true })
 
     const after = await fetch(`${baseUrl}/api/pricing`)
     const afterData = await after.json()
-    expect(afterData.registry.unresolvedLocalModels).toContain('provider/claude-sonnet-4-6')
+    expect(afterData.registry.unresolvedLocalModels).toContain('custom-gateway/sonnet-alias')
     expect(afterData.localBindings).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        model: 'provider/claude-sonnet-4-6',
+        model: 'custom-gateway/sonnet-alias',
         modelKey: null,
         hasPrice: false,
       }),
@@ -298,7 +315,7 @@ describe('API Server', () => {
 
   it('recalculates pricing costs only after the explicit recalc endpoint is triggered', async () => {
     insertTestRecord(db, {
-      model: 'provider/claude-sonnet-4-6',
+      model: 'custom-gateway/sonnet-alias',
       provider: 'unknown',
       input_tokens: 1_000_000,
       output_tokens: 500_000,
@@ -310,7 +327,7 @@ describe('API Server', () => {
     const bind = await fetch(`${baseUrl}/api/pricing/alias`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ alias: 'provider/claude-sonnet-4-6', modelKey: 'claude-sonnet-4-6' }),
+      body: JSON.stringify({ alias: 'custom-gateway/sonnet-alias', modelKey: 'claude-sonnet-4-6' }),
     })
     expect(bind.ok).toBe(true)
     expect(await bind.json()).toMatchObject({ ok: true, needsRecalc: true })

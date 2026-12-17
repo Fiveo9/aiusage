@@ -34,10 +34,14 @@ describe('curated pricing aliases (issue #69)', () => {
     setRuntimePriceTable(runtimeBase, runtimeOverrides)
   })
 
-  it('points every curated alias at a longer registry key of the same family', () => {
+  it('has valid, unique curated aliases without self-loops', () => {
+    const seen = new Set<string>()
     for (const { alias, modelKey } of CURATED_PRICE_ALIASES) {
-      expect(modelKey.length).toBeGreaterThan(alias.replace(/-(high|low)$/, '').length)
-      expect(modelKey.startsWith(alias.replace(/-(high|low)$/, ''))).toBe(true)
+      expect(alias.trim()).toBe(alias)
+      expect(modelKey.trim()).toBe(modelKey)
+      expect(alias).not.toBe(modelKey)
+      expect(seen.has(alias)).toBe(false)
+      seen.add(alias)
     }
   })
 
@@ -146,13 +150,11 @@ describe('curated pricing aliases (issue #69)', () => {
     expect(resolvePrice('gemini-3.1-pro-low')).toMatchObject({ input: 2, output: 12 })
   })
 
-  it('is applied whenever a database is opened after prices were synced', () => {
-    insertPrice('gemini-3-pro-preview', 2, 12)
-    expect(aliasRow('gemini-3-pro')).toBeUndefined()
+  it('maps Antigravity orchestrator routing alias gemini-pro-orchestrator-neon to gemini-4-neon', () => {
+    insertPrice('gemini-4-neon', 3, 15)
+    ensureCuratedPricingAliases(db)
 
-    initializeDatabase(db)
-
-    expect(aliasRow('gemini-3-pro')).toMatchObject({ model_key: 'gemini-3-pro-preview', origin: 'builtin' })
-    expect(resolvePrice('gemini-3-pro-high')).toMatchObject({ input: 2, output: 12 })
+    expect(aliasRow('gemini-pro-orchestrator-neon')).toMatchObject({ model_key: 'gemini-4-neon', origin: 'builtin', source: 'aiusage' })
+    expect(resolvePriceFromRegistry(db, 'gemini-pro-orchestrator-neon')).toMatchObject({ input: 3, output: 15 })
   })
 })

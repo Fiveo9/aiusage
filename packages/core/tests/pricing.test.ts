@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { PRICE_TABLE, calculateCost, removePriceOverride, resolvePrice, setPriceOverride } from '../src/pricing.js'
+import { PRICE_TABLE, calculateCost, removePriceOverride, resolvePrice, setPriceOverride, setRuntimePriceTable } from '../src/pricing.js'
 import { FALLBACK_RATE } from '../src/exchange-rate.js'
 import { TEST_PRICE_TABLE } from './setup.js'
 
@@ -192,5 +192,43 @@ describe('resolvePrice', () => {
     expect(resolvePrice(model)).toEqual(entry)
     removePriceOverride(model)
     expect(resolvePrice(model)).toBeUndefined()
+  })
+
+  it('strips arbitrary multi-level relay prefixes while prioritizing specific full keys', () => {
+    setRuntimePriceTable({
+      'gpt-6-astra': { input: 2, output: 10 },
+      'gpt-6.1-sol': { input: 3, output: 15 },
+      'gpt-6.2-sol': { input: 4, output: 20 },
+      'specific-relay/gpt-6-astra': { input: 9, output: 45 },
+    })
+    try {
+      expect(resolvePrice('la-magpie/zzzcoding-2/gpt-6-astra')).toEqual({ input: 2, output: 10 })
+      expect(resolvePrice('cpa/gpt-6.1-sol')).toEqual({ input: 3, output: 15 })
+      expect(resolvePrice('esp/muyuan/gpt-6.2-sol')).toEqual({ input: 4, output: 20 })
+      expect(resolvePrice('specific-relay/gpt-6-astra')).toEqual({ input: 9, output: 45 })
+    } finally {
+      setRuntimePriceTable(TEST_PRICE_TABLE)
+    }
+  })
+
+  it('resolves normalized version separators, snapshot dates, effort qualifiers, and preview fallbacks', () => {
+    setRuntimePriceTable({
+      'deepseek-v4.1-flash': { input: 0.3, output: 1.2 },
+      'claude-opus-4-8': { input: 5, output: 25 },
+      'gemini-3.8-flash': { input: 0.5, output: 2 },
+      'gemini-4-hydrogen': { input: 1.5, output: 7.5 },
+      'claude-sonnet-4-5': { input: 3, output: 15 },
+      'gemini-3.1-pro-preview': { input: 2, output: 12 },
+    })
+    try {
+      expect(resolvePrice('ds-aidock/deepseek-v4-1-flash-261017')).toEqual({ input: 0.3, output: 1.2 })
+      expect(resolvePrice('claude-opus-4.8')).toEqual({ input: 5, output: 25 })
+      expect(resolvePrice('cpa/gemini-3.8-flash-high')).toEqual({ input: 0.5, output: 2 })
+      expect(resolvePrice('gemini-4-hydrogen-tiered-high')).toEqual({ input: 1.5, output: 7.5 })
+      expect(resolvePrice('claude-sonnet-4-5@20250929')).toEqual({ input: 3, output: 15 })
+      expect(resolvePrice('gemini-3.1-pro')).toEqual({ input: 2, output: 12 })
+    } finally {
+      setRuntimePriceTable(TEST_PRICE_TABLE)
+    }
   })
 })

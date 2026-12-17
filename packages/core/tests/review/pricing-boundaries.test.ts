@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { calculateCost, getBasePriceTable, getUserOverrides, removePriceOverride, resolvePrice, resolvePriceFromTable, setPriceOverride, setRuntimePriceTable } from '../../src/pricing.js'
+import { calculateCost, compileModelPriceMatcher, getBasePriceTable, getUserOverrides, removePriceOverride, resolveModelPriceMatch, resolvePrice, resolvePriceFromTable, setPriceOverride, setRuntimePriceTable } from '../../src/pricing.js'
 
 const base = getBasePriceTable()
 const overrides = getUserOverrides()
@@ -32,5 +32,41 @@ describe('price key boundaries', () => {
     removePriceOverride('synthetic-alias')
     expect(resolvePrice('synthetic-alias')).toBe(exact)
     expect(resolvePrice('synthetic-alias-suffix')).toBe(prefix)
+  })
+  it('enforces prefix boundaries and protects explicit free models from paid fallbacks while keeping compiled parity', () => {
+    const exactTable = {
+      hy4: { input: 0.4, output: 1.2 },
+      'gpt-4': { input: 30, output: 60 },
+      'ox-alpha': { input: 1, output: 2 },
+      'deepseek-r1': { input: 0.5, output: 2 },
+      'exact-free-model-free': { input: 0, output: 0 },
+    }
+    const prefixTable = {
+      ...exactTable,
+      'workbuddy-ai/': { input: 0.1, output: 0.2 },
+    }
+    const matcher = compileModelPriceMatcher(exactTable, prefixTable)
+
+    for (const model of [
+      'hy4free',
+      'gpt-4o',
+      'ox-alpha-free',
+      'deepseek-r1:free',
+      'workbuddy-ai/hy4free',
+      'exact-free-model-free',
+    ]) {
+      expect(matcher(model)).toEqual(resolveModelPriceMatch(model, exactTable, prefixTable))
+    }
+
+    expect(resolveModelPriceMatch('hy4free', exactTable)).toBeUndefined()
+    expect(resolveModelPriceMatch('gpt-4o', exactTable)).toBeUndefined()
+    expect(resolveModelPriceMatch('ox-alpha-free', exactTable)).toBeUndefined()
+    expect(resolveModelPriceMatch('deepseek-r1:free', exactTable)).toBeUndefined()
+    expect(resolveModelPriceMatch('exact-free-model-free', exactTable)?.entry).toEqual({ input: 0, output: 0 })
+    expect(resolveModelPriceMatch('workbuddy-ai/hy4free', exactTable, prefixTable)).toMatchObject({
+      key: 'workbuddy-ai/',
+      matchType: 'prefix',
+      entry: { input: 0.1, output: 0.2 },
+    })
   })
 })

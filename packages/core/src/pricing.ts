@@ -91,6 +91,7 @@ export const CURATED_PRICE_ALIASES: ReadonlyArray<{ alias: string; modelKey: str
   { alias: 'gemini-3-pro-high', modelKey: 'gemini-3-pro-preview' },
   { alias: 'gemini-3-pro-low', modelKey: 'gemini-3-pro-preview' },
   { alias: 'gemini-3-flash', modelKey: 'gemini-3-flash-preview' },
+  { alias: 'gemini-pro-orchestrator-neon', modelKey: 'gemini-4-neon' },
 ]
 
 export interface CuratedPrice {
@@ -133,22 +134,155 @@ export const CURATED_PRICES: ReadonlyArray<CuratedPrice> = [
   },
 ]
 
-const PROVIDER_PREFIXES = [
-  'accounts/fireworks/models/',
-  'moonshotai/',
-  'z-ai/',
-  'zai-org/',
-  'frank/',
-  'nvidia/',
-  'glink/',
-  'antchat/',
-]
+const PREFIX_BOUNDARY = /[-_.:/@]/
+const SNAPSHOT_DATE_SUFFIX = /(?:-20\d{6}|-20\d{2}-\d{2}-\d{2}|-\d{6}|-\d{4}|@\d{8})$/
+const EFFORT_OR_ROUTING_SUFFIX = /-(?:tiered-(?:extra-low|low|medium|high|xhigh)|extra-low|xhigh|high|medium|low|max|thinking|latest)$/
+const CLAUDE_VERSION_FIRST = /^claude-(\d+(?:[.-]\d+)?)-(opus|sonnet|haiku)(.*)$/
+const CLAUDE_FAMILY_FIRST = /^claude-(opus|sonnet|haiku)-(\d+(?:[.-]\d+)?)(.*)$/
 
 /**
- * Resolve price for a model: exact match first, then prefix match.
- * Strips known provider prefixes before matching.
+ * Progressive `/` suffix candidates ordered from most specific (full name)
+ * to least specific (final segment after the last `/`), allowing arbitrary
+ * single- or multi-level relay prefixes to fall back to canonical pricing keys
+ * while preserving exact matches on provider-qualified entries.
+ */
+function slashSuffixCandidates(model: string): string[] {
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const add = (value: string) => {
+    if (value && !seen.has(value)) {
+      seen.add(value)
+      candidates.push(value)
+    }
+  }
+  add(model)
+  let slash = model.indexOf('/')
+  while (slash >= 0) {
+    add(model.slice(slash + 1))
+    slash = model.indexOf('/', slash + 1)
+  }
+  return candidates
+}
+
+/** Explicit free variants (`*-free`, `*:free`) must not silently fall back to paid models. */
+function isExplicitFreeModel(model: string): boolean {
+  const slash = model.lastIndexOf('/')
+  const tail = (slash >= 0 ? model.slice(slash + 1) : model).toLowerCase()
+  return /(?:^|[-_.:])free$/.test(tail)
+}
+
+function dotHyphenVariants(value: string): string[] {
+  const variants = [value]
+  const dotted = value.replace(/(\d)-(\d)/g, '$1.$2')
+  if (dotted !== value) variants.push(dotted)
+  const hyphened = value.replace(/(\d)\.(\d)/g, '$1-$2')
+  if (hyphened !== value) variants.push(hyphened)
+  return variants
+}
+
+function stripDateOrQualifierOnce(value: string): string {
+  const withoutDate = value.replace(SNAPSHOT_DATE_SUFFIX, '')
+  if (withoutDate !== value) return withoutDate
+  return value.replace(EFFORT_OR_ROUTING_SUFFIX, '')
+}
+
+function claudeOrderVariants(value: string): string[] {
+  const out: string[] = []
+  const vFirst = CLAUDE_VERSION_FIRST.exec(value)
+  if (vFirst) out.push(`claude-${vFirst[2]}-${vFirst[1]}${vFirst[3]}`)
+  const fFirst = CLAUDE_FAMILY_FIRST.exec(value)
+  if (fFirst) out.push(`claude-${fFirst[2]}-${fFirst[1]}${fFirst[3]}`)
+  return out
+}
+
+/**
+ * Safe normalized exact candidates (Tier 2) generated when Tier 1 misses:
+ * strips snapshot dates / effort qualifiers, normalizes version dot vs hyphen,
+ * swaps Claude version/family order, and toggles `-preview`.
+ */
+function normalizedExactCandidates(tier1Candidates: string[]): string[] {
+  const tier1Lower = new Set(tier1Candidates.map((candidate) => candidate.toLowerCase()))
+  const normalized: string[] = []
+  const seen = new Set<string>(tier1Lower)
+  const add = (value: string) => {
+    if (value && !seen.has(value)) {
+      seen.add(value)
+      normalized.push(value)
+    }
+  }
+
+  const baseForms: string[] = []
+  const baseSeen = new Set<string>()
+  const pushBase = (value: string) => {
+    if (value && !baseSeen.has(value)) {
+      baseSeen.add(value)
+      baseForms.push(value)
+    }
+  }
+
+  for (const candidate of tier1Candidates) {
+    let current = candidate.toLowerCase()
+    pushBase(current)
+    for (let pass = 0; pass < 2; pass++) {
+      const stripped = stripDateOrQualifierOnce(current)
+      if (!stripped || stripped === current) break
+      pushBase(stripped)
+      current = stripped
+    }
+  }
+
+  const expanded: string[] = []
+  for (const form of baseForms) {
+    for (const v of dotHyphenVariants(form)) {
+      expanded.push(v)
+      add(v)
+    }
+    for (const claudeAlt of claudeOrderVariants(form)) {
+      for (const v of dotHyphenVariants(claudeAlt)) {
+        expanded.push(v)
+        add(v)
+      }
+    }
+  }
+
+  for (const form of expanded) {
+    if (form.endsWith('-preview')) {
+      add(form.slice(0, -'-preview'.length))
+    } else {
+      add(`${form}-preview`)
+    }
+  }
+
+  return normalized
+}
+
+function prefixSearchCandidates(tier1Candidates: string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of tier1Candidates) {
+    for (const variant of dotHyphenVariants(candidate.toLowerCase())) {
+      if (variant && !seen.has(variant)) {
+        seen.add(variant)
+        out.push(variant)
+      }
+    }
+  }
+  return out
+}
+
+function isPrefixBoundary(keyLower: string, candidateLower: string): boolean {
+  if (!keyLower) return false
+  if (candidateLower.length === keyLower.length) return true
+  return PREFIX_BOUNDARY.test(keyLower[keyLower.length - 1])
+    || PREFIX_BOUNDARY.test(candidateLower[keyLower.length])
+}
+
+/**
+ * Resolve price for a model: exact match first (across progressive `/` suffixes),
+ * then safe normalized variants, then boundary-safe longest prefix match.
  * e.g. 'claude-haiku-4-5-20251001' matches 'claude-haiku-4-5'
- *      'z-ai/glm-5-20260211' matches 'glm-5'
+ *      'la-magpie/zzzcoding-2/gpt-6-astra' matches 'gpt-6-astra'
+ *      'ds-aidock/deepseek-v4-1-flash-261017' matches 'deepseek-v4.1-flash'
  */
 export function resolvePrice(model: string): PriceEntry | undefined {
   if (resolvedPriceCache.has(model)) return resolvedPriceCache.get(model)
@@ -167,16 +301,28 @@ export function resolveModelPriceMatch<T>(
 ): { key: string; entry: T; matchType: 'exact' | 'prefix' } | undefined {
   // Compatibility calls accept mutable tables/getters. Only the chosen value
   // is read, and no object-identity cache changes their existing semantics.
-  const candidates = priceCandidates(model)
+  const candidates = slashSuffixCandidates(model)
   for (const key of candidates) if (Object.hasOwn(exactTable, key)) return { key, entry: exactTable[key], matchType: 'exact' }
   const exactKeys = Object.keys(exactTable).sort()
+  const folded = new Map<string, string>()
+  for (const key of exactKeys) {
+    const lower = key.toLowerCase()
+    if (!folded.has(lower)) folded.set(lower, key)
+  }
   for (const candidate of candidates) {
-    const key = exactKeys.find(key => key.toLowerCase() === candidate.toLowerCase())
+    const key = folded.get(candidate.toLowerCase())
     if (key !== undefined) return { key, entry: exactTable[key], matchType: 'exact' }
   }
+  if (isExplicitFreeModel(model)) return undefined
+  for (const candidate of normalizedExactCandidates(candidates)) {
+    const key = folded.get(candidate)
+    if (key !== undefined) return { key, entry: exactTable[key], matchType: 'exact' }
+  }
+  const prefixCandidates = prefixSearchCandidates(candidates)
   let best: string | undefined
   for (const key of Object.keys(prefixTable).sort()) {
-    if (candidates.some(candidate => candidate.toLowerCase().startsWith(key.toLowerCase()))
+    const keyLower = key.toLowerCase()
+    if (prefixCandidates.some((candidate) => candidate.startsWith(keyLower) && isPrefixBoundary(keyLower, candidate))
       && (best === undefined || key.length > best.length)) best = key
   }
   return best === undefined ? undefined : { key: best, entry: prefixTable[best], matchType: 'prefix' }
@@ -193,51 +339,46 @@ export function compileModelPriceMatcher<T>(
   const exact = new Map(Object.getOwnPropertyNames(exactTable).map(key => [key, exactTable[key]]))
   const folded = new Map<string, string>()
   for (const key of exactKeys) if (!folded.has(key.toLowerCase())) folded.set(key.toLowerCase(), key)
-  interface Node { children: Map<string, Node>; match?: { key: string; entry: T } }
+  interface Node { children: Map<string, Node>; match?: { key: string; lower: string; entry: T } }
   const root: Node = { children: new Map() }
   const prefixKeys = prefixTable === exactTable ? exactKeys : Object.keys(prefixTable).sort()
   for (const key of prefixKeys) {
     let node = root
-    for (const character of key.toLowerCase()) {
+    const lower = key.toLowerCase()
+    for (const character of lower) {
       let child = node.children.get(character)
       if (!child) { child = { children: new Map() }; node.children.set(character, child) }
       node = child
     }
-    if (!node.match || key.length > node.match.key.length) node.match = { key, entry: prefixTable[key] }
+    if (!node.match || key.length > node.match.key.length) node.match = { key, lower, entry: prefixTable[key] }
   }
   return (model) => {
-    const candidates = priceCandidates(model)
+    const candidates = slashSuffixCandidates(model)
     for (const key of candidates) if (exact.has(key)) return { key, entry: exact.get(key)!, matchType: 'exact' }
     for (const candidate of candidates) {
       const key = folded.get(candidate.toLowerCase())
       if (key !== undefined) return { key, entry: exact.get(key)!, matchType: 'exact' }
     }
+    if (isExplicitFreeModel(model)) return undefined
+    for (const candidate of normalizedExactCandidates(candidates)) {
+      const key = folded.get(candidate)
+      if (key !== undefined) return { key, entry: exact.get(key)!, matchType: 'exact' }
+    }
     let best: { key: string; entry: T } | undefined
-    const choose = (match: typeof best) => {
+    const choose = (match: Node['match']) => {
       if (match && (!best || match.key.length > best.key.length || (match.key.length === best.key.length && match.key < best.key))) best = match
     }
-    for (const candidate of candidates) {
+    for (const candidate of prefixSearchCandidates(candidates)) {
       let node: Node | undefined = root
-      choose(node.match)
-      for (const character of candidate.toLowerCase()) {
+      if (node.match && isPrefixBoundary(node.match.lower, candidate)) choose(node.match)
+      for (const character of candidate) {
         node = node.children.get(character)
         if (!node) break
-        choose(node.match)
+        if (node.match && isPrefixBoundary(node.match.lower, candidate)) choose(node.match)
       }
     }
-    return best ? { ...best, matchType: 'prefix' } : undefined
+    return best ? { key: best.key, entry: best.entry, matchType: 'prefix' } : undefined
   }
-}
-
-function priceCandidates(model: string): string[] {
-  let stripped = model
-  for (const prefix of PROVIDER_PREFIXES) {
-    if (stripped.toLowerCase().startsWith(prefix)) {
-      stripped = stripped.slice(prefix.length)
-      break
-    }
-  }
-  return [...new Set([model, model.toLowerCase(), stripped, stripped.toLowerCase()])]
 }
 
 function resolvePriceFromTable(

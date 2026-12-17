@@ -370,4 +370,28 @@ describe('LiteLLM price sync key collisions (issue #92)', () => {
     expect(rounded(db.prepare('SELECT input, output FROM model_price_sync_baselines WHERE model_key = ?').get('claude-haiku-4-5') as { input: number; output: number }))
       .toEqual({ input: 1, output: 5 })
   })
+
+  it('creates tail aliases for multi-segment LiteLLM models and yields when a real price exists under that tail name', async () => {
+    await sync([
+      ['aiand/moonshotai/kimi-k3', chat('aiand', 0.6, 3)],
+      ['other/moonshotai/kimi-k3', chat('other', 0.9, 4)],
+    ])
+    expect(priceRow('moonshotai/kimi-k3')).toMatchObject({ input: 0.6 })
+    expect(aliasTarget('kimi-k3')).toBe('moonshotai/kimi-k3')
+    expect(rounded(resolvePriceFromRegistry(db, 'kimi-k3'))).toEqual({ input: 0.6, output: 3 })
+
+    // Adding an explicit real price row under kimi-k3 causes the tail shortcut to point to itself.
+    const now = Date.now()
+    db.prepare(`
+      INSERT INTO model_prices (
+        model_key, provider, input, output, cache_read, cache_write, currency, source, source_model_id,
+        source_url, origin, status, last_synced_at, created_at, updated_at
+      ) VALUES ('kimi-k3', 'moonshot', 0.5, 2.5, NULL, NULL, 'USD', 'aiusage', 'kimi-k3', NULL, 'builtin', 'active', NULL, ?, ?)
+    `).run(now, now)
+    await sync([
+      ['aiand/moonshotai/kimi-k3', chat('aiand', 0.6, 3)],
+    ])
+    expect(aliasTarget('kimi-k3')).toBe('kimi-k3')
+    expect(rounded(resolvePriceFromRegistry(db, 'kimi-k3'))).toEqual({ input: 0.5, output: 2.5 })
+  })
 })

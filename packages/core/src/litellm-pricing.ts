@@ -92,7 +92,12 @@ export function pickLitellmOwner(key: string, candidates: LitellmCandidate[]): L
 
 export interface LitellmPricingPlan {
   prices: LitellmCandidate[]
-  /** `datedShortcut` marks `claude-x` standing in for `claude-x-20250101`. */
+  /**
+   * `datedShortcut` marks fallback aliases (`claude-x` standing in for
+   * `claude-x-20250101`, or a short tail alias `kimi-k3` pointing at
+   * `moonshotai/kimi-k3`) that must yield if an active price exists under that
+   * exact name.
+   */
   aliases: Array<{ alias: string; modelKey: string; provider: string; datedShortcut: boolean }>
   skipped: number
 }
@@ -163,6 +168,21 @@ export function planLitellmPricing(data: Record<string, LitellmEntry>): LitellmP
     if (!owners.has(entry.sourceModelId)) aliases.set(entry.sourceModelId, { modelKey: entry.modelKey, provider: entry.provider, datedShortcut: false })
   }
   for (const [key, owner] of owners) aliases.set(key, { modelKey: key, provider: owner.provider, datedShortcut: false })
+
+  const byTail = new Map<string, LitellmCandidate[]>()
+  for (const [key, owner] of owners) {
+    const slash = key.lastIndexOf('/')
+    if (slash < 0) continue
+    const tail = key.slice(slash + 1)
+    if (!tail || owners.has(tail) || aliases.has(tail)) continue
+    const group = byTail.get(tail)
+    if (group) group.push({ ...owner, modelKey: key })
+    else byTail.set(tail, [{ ...owner, modelKey: key }])
+  }
+  for (const tail of [...byTail.keys()].sort()) {
+    const winner = pickLitellmOwner(tail, byTail.get(tail)!)
+    aliases.set(tail, { modelKey: winner.modelKey, provider: winner.provider, datedShortcut: true })
+  }
 
   return {
     prices: [...owners].map(([modelKey, owner]) => ({ ...owner, modelKey })),

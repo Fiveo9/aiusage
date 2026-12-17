@@ -8,10 +8,12 @@ export interface RuntimeSettingsControllerOptions {
   runCleanup: (db: Database.Database, retentionDays: number) => unknown | Promise<unknown>
   runSync?: () => void
   onSyncScheduleChanged?: (nextSyncAt: number | undefined) => void
+  runPricingSync?: () => unknown | Promise<unknown>
   cleanupIntervalMs?: number
 }
 
 const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000
+const DEFAULT_PRICING_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000
 const MIN_PARSE_INTERVAL_MS = 1000
 const MIN_SYNC_INTERVAL_MS = 60 * 1000
 
@@ -30,12 +32,15 @@ export class RuntimeSettingsController {
   private readonly runCleanupFn: RuntimeSettingsControllerOptions['runCleanup']
   private readonly runSyncFn: RuntimeSettingsControllerOptions['runSync']
   private readonly onSyncScheduleChangedFn: RuntimeSettingsControllerOptions['onSyncScheduleChanged']
+  private readonly runPricingSyncFn: RuntimeSettingsControllerOptions['runPricingSync']
   private readonly cleanupIntervalMs: number
   private parseTimer: ReturnType<typeof setInterval> | null = null
   private cleanupTimer: ReturnType<typeof setInterval> | null = null
   private syncTimer: ReturnType<typeof setInterval> | null = null
+  private pricingSyncTimer: ReturnType<typeof setInterval> | null = null
   private parseInFlight = false
   private cleanupInFlight = false
+  private pricingSyncInFlight = false
   private started = false
 
   constructor(options: RuntimeSettingsControllerOptions) {
@@ -45,6 +50,7 @@ export class RuntimeSettingsController {
     this.runCleanupFn = options.runCleanup
     this.runSyncFn = options.runSync
     this.onSyncScheduleChangedFn = options.onSyncScheduleChanged
+    this.runPricingSyncFn = options.runPricingSync
     this.cleanupIntervalMs = options.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS
   }
 
@@ -64,9 +70,11 @@ export class RuntimeSettingsController {
     if (this.parseTimer) clearInterval(this.parseTimer)
     if (this.cleanupTimer) clearInterval(this.cleanupTimer)
     if (this.syncTimer) clearInterval(this.syncTimer)
+    if (this.pricingSyncTimer) clearInterval(this.pricingSyncTimer)
     this.parseTimer = null
     this.cleanupTimer = null
     this.syncTimer = null
+    this.pricingSyncTimer = null
   }
 
   private applyConfig(): void {
@@ -74,9 +82,11 @@ export class RuntimeSettingsController {
     if (this.parseTimer) clearInterval(this.parseTimer)
     if (this.cleanupTimer) clearInterval(this.cleanupTimer)
     if (this.syncTimer) clearInterval(this.syncTimer)
+    if (this.pricingSyncTimer) clearInterval(this.pricingSyncTimer)
     this.parseTimer = null
     this.cleanupTimer = null
     this.syncTimer = null
+    this.pricingSyncTimer = null
 
     // The floors PUT /api/config enforces, applied here as well: releases
     // before it saved any value, and a refresh interval of 30 ms parsed back
@@ -112,6 +122,18 @@ export class RuntimeSettingsController {
     } else {
       this.onSyncScheduleChangedFn?.(undefined)
     }
+
+    if (this.runPricingSyncFn) {
+      const rawPricing = config?.pricingSyncInterval
+      const pricingInterval = rawPricing === 0
+        ? 0
+        : Math.min(atLeast(Number(rawPricing ?? DEFAULT_PRICING_SYNC_INTERVAL_MS), MIN_SYNC_INTERVAL_MS), MAX_TIMER_DELAY_MS)
+      if (pricingInterval > 0) {
+        this.pricingSyncTimer = setInterval(() => {
+          void this.runPricingSyncSafely()
+        }, pricingInterval)
+      }
+    }
   }
 
   private async runParseSafely(): Promise<void> {
@@ -137,6 +159,18 @@ export class RuntimeSettingsController {
       console.error('[settings-controller] cleanup failed:', err)
     } finally {
       this.cleanupInFlight = false
+    }
+  }
+
+  private async runPricingSyncSafely(): Promise<void> {
+    if (!this.runPricingSyncFn || this.pricingSyncInFlight) return
+    this.pricingSyncInFlight = true
+    try {
+      await this.runPricingSyncFn()
+    } catch (err) {
+      console.error('[settings-controller] pricing sync failed:', err)
+    } finally {
+      this.pricingSyncInFlight = false
     }
   }
 

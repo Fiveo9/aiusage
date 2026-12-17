@@ -11,10 +11,15 @@ import {
   type PriceEntry,
 } from '@aiusage/core'
 import type { Config } from './config.js'
+import type { RecalcResult } from './commands/recalc.js'
 
 export { planLitellmPricing, type LitellmPricingPlan } from '@aiusage/core'
 
 const LITELLM_PRICING_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json'
+export const LITELLM_PRICING_MIRROR_URL = 'https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json'
+export const DEFAULT_PRICING_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const PRICING_SYNC_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
+const PRICING_FETCH_TIMEOUT_MS = 20_000
 
 interface ModelPriceRow {
   model_key: string
@@ -574,12 +579,128 @@ export function ensureCuratedPrices(db: Database.Database): void {
   seed(Date.now())
 }
 
-export async function fetchLitellmPricing(): Promise<Record<string, LitellmEntry>> {
-  const response = await fetch(LITELLM_PRICING_URL, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) })
+async function fetchPricingJson(url: string): Promise<Record<string, LitellmEntry>> {
+  const response = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(PRICING_FETCH_TIMEOUT_MS) })
   if (!response.ok) throw new Error(`LiteLLM pricing fetch failed: HTTP ${response.status}`)
   const data = await response.json()
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('LiteLLM returned an invalid pricing object')
   return data as Record<string, LitellmEntry>
+}
+
+export async function fetchLitellmPricing(): Promise<Record<string, LitellmEntry>> {
+  const customUrl = process.env.AIUSAGE_PRICING_URL?.trim()
+  const urls = customUrl ? [customUrl] : [LITELLM_PRICING_URL, LITELLM_PRICING_MIRROR_URL]
+  let lastError: unknown
+  for (const url of urls) {
+    try {
+      return await fetchPricingJson(url)
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'LiteLLM pricing fetch failed'))
+}
+
+export function hasSyncedLitellmPrices(db: Database.Database): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM model_prices WHERE status = 'active' AND source = 'litellm' LIMIT 1").get()
+    || db.prepare("SELECT 1 FROM model_price_sync_baselines WHERE source = 'litellm' LIMIT 1").get(),
+  )
+}
+
+export function getLastPricingSyncedAt(db: Database.Database): number | null {
+  const priceRow = db.prepare("SELECT MAX(last_synced_at) AS ts FROM model_prices WHERE status = 'active' AND source = 'litellm'").get() as { ts: number | null } | undefined
+  const baseRow = db.prepare("SELECT MAX(last_synced_at) AS ts FROM model_price_sync_baselines WHERE source = 'litellm'").get() as { ts: number | null } | undefined
+  const timestamps = [priceRow?.ts, baseRow?.ts].filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  return timestamps.length > 0 ? Math.max(...timestamps) : null
+}
+
+export interface AutoPricingSyncOptions {
+  db: Database.Database
+  loadConfig?: () => Config | null
+  runDbWrite?: <T>(task: () => T | Promise<T>) => Promise<T>
+  currentDeviceInstanceId?: string
+  cooldownMs?: number
+  now?: () => number
+  fetchPricing?: () => Promise<Record<string, LitellmEntry>>
+  recalcUnknown?: (db: Database.Database, options: { currentDeviceInstanceId?: string }) => Promise<RecalcResult>
+}
+
+export interface AutoPricingSyncResult {
+  synced: boolean
+  reason?: 'disabled' | 'fresh' | 'cooldown' | 'in_flight' | 'error'
+  summary?: PricingSyncSummary
+  recalc?: RecalcResult
+  error?: string
+}
+
+export function createAutoPricingSync(options: AutoPricingSyncOptions) {
+  const {
+    db,
+    loadConfig: loadCfg = () => null,
+    runDbWrite = async <T>(task: () => T | Promise<T>) => await task(),
+    currentDeviceInstanceId,
+    cooldownMs = PRICING_SYNC_FAILURE_COOLDOWN_MS,
+    now = () => Date.now(),
+    fetchPricing = fetchLitellmPricing,
+    recalcUnknown,
+  } = options
+
+  let inFlight: Promise<AutoPricingSyncResult> | null = null
+  let lastFailureAt: number | null = null
+
+  const syncIfStale = async (): Promise<AutoPricingSyncResult> => {
+    if (inFlight) return { synced: false, reason: 'in_flight' }
+
+    const run = async (): Promise<AutoPricingSyncResult> => {
+      const config = loadCfg()
+      const configuredInterval = config?.pricingSyncInterval
+      if (configuredInterval === 0) return { synced: false, reason: 'disabled' }
+
+      const intervalMs = typeof configuredInterval === 'number' && Number.isFinite(configuredInterval) && configuredInterval > 0
+        ? configuredInterval
+        : DEFAULT_PRICING_SYNC_INTERVAL_MS
+      const currentTime = now()
+      if (lastFailureAt != null && currentTime - lastFailureAt < cooldownMs) {
+        return { synced: false, reason: 'cooldown' }
+      }
+
+      const synced = hasSyncedLitellmPrices(db)
+      const lastSyncedAt = getLastPricingSyncedAt(db)
+      const isStale = !synced || lastSyncedAt == null || currentTime - lastSyncedAt >= intervalMs
+      if (!isStale) return { synced: false, reason: 'fresh' }
+
+      try {
+        const prices = await fetchPricing()
+        const recalcRunner = recalcUnknown
+          ?? (await import('./commands/recalc.js')).recalcUnknownCosts
+        const applied = await runDbWrite(async () => {
+          const summary = applyLitellmPricing(db, prices)
+          loadPricingRuntime(db, loadCfg())
+          const recalc = await recalcRunner(db, { currentDeviceInstanceId })
+          return { summary, recalc }
+        })
+        lastFailureAt = null
+        return { synced: true, summary: applied.summary, recalc: applied.recalc }
+      } catch (error) {
+        lastFailureAt = now()
+        return {
+          synced: false,
+          reason: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
+
+    inFlight = run().finally(() => { inFlight = null })
+    return inFlight
+  }
+
+  return { syncIfStale }
+}
+
+export async function autoSyncPricingIfStale(options: AutoPricingSyncOptions): Promise<AutoPricingSyncResult> {
+  return createAutoPricingSync(options).syncIfStale()
 }
 
 export function applyLitellmPricing(db: Database.Database, data: Record<string, LitellmEntry>): PricingSyncSummary {

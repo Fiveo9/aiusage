@@ -53,6 +53,8 @@ export interface Config {
   exchangeRateCache?: ExchangeRateCache
   /** Auto-sync interval in milliseconds (0 or undefined = disabled) */
   syncInterval?: number
+  /** Auto pricing sync interval in milliseconds (undefined = 24h default, 0 = disabled) */
+  pricingSyncInterval?: number
 }
 
 /** `config.json` exists but cannot be used; see `JsonFileError`. */

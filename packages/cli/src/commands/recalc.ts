@@ -40,6 +40,10 @@ export interface RecalcOptions {
    * transaction and is never interrupted.
    */
   betweenBatches?: () => Promise<void>
+  /** Only reprice records currently marked `cost_source = 'unknown'`. */
+  onlyUnknown?: boolean
+  /** Only reprice records whose stored `model` matches one of these values. */
+  models?: string[]
 }
 
 interface RecalcRow {
@@ -76,7 +80,17 @@ function pricingModel(record: RecalcRow): string {
  * once (see `createRegistryPriceLookup`).
  */
 export async function recalcPricing(db: Database.Database, options: RecalcOptions = {}): Promise<RecalcResult> {
-  const { currentDeviceInstanceId, onProgress, betweenBatches } = options
+  const { currentDeviceInstanceId, onProgress, betweenBatches, onlyUnknown, models } = options
+  const uniqueModels = models
+    ? [...new Set(models.map((model) => model.trim()).filter(Boolean))]
+    : undefined
+  if (uniqueModels && uniqueModels.length === 0) {
+    return { updatedCount: 0, skippedCount: 0, syncedUpdatedCount: 0 }
+  }
+  if (onlyUnknown && !uniqueModels && !db.prepare("SELECT 1 FROM records WHERE cost_source = 'unknown' LIMIT 1").get()) {
+    return { updatedCount: 0, skippedCount: 0, syncedUpdatedCount: 0 }
+  }
+
   let updatedCount = 0
   let skippedCount = 0
   let syncedUpdatedCount = 0
@@ -85,8 +99,24 @@ export async function recalcPricing(db: Database.Database, options: RecalcOption
   const exchangeRate = resolveExchangeRate(loadConfig() ?? {})
   const prices = createRegistryPriceLookup(db)
 
+  const whereClauses: string[] = []
+  const filterParams: Record<string, string> = {}
+  if (onlyUnknown) whereClauses.push("cost_source = 'unknown'")
+  if (uniqueModels) {
+    const placeholders = uniqueModels.map((model, index) => {
+      const key = `m${index}`
+      filterParams[key] = model
+      return `@${key}`
+    })
+    whereClauses.push(`model IN (${placeholders.join(', ')})`)
+  }
+  const baseWhere = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : ''
+  const batchWhere = whereClauses.length > 0
+    ? `WHERE ${whereClauses.join(' AND ')} AND id > @lastId`
+    : 'WHERE id > @lastId'
+
   const selectBatch = db.prepare(
-    'SELECT id, tool, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, cost, cost_source, origin FROM records WHERE id > @lastId ORDER BY id LIMIT @limit'
+    `SELECT id, tool, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, cost, cost_source, origin FROM records ${batchWhere} ORDER BY id LIMIT @limit`
   )
 
   // A pulled row's updated_at is the version of the remote record it mirrors:
@@ -108,7 +138,7 @@ export async function recalcPricing(db: Database.Database, options: RecalcOption
   // the write. Returns the number of rows read: 0 once every row was read.
   const mirrorOptions = currentDeviceInstanceId ? { excludeDeviceInstanceId: currentDeviceInstanceId } : {}
   const applyBatch = db.transaction((): number => {
-    const batch = selectBatch.all({ lastId, limit: BATCH_SIZE }) as RecalcRow[]
+    const batch = selectBatch.all({ ...filterParams, lastId, limit: BATCH_SIZE }) as RecalcRow[]
     const repriced: SyncedRecordPricing[] = []
 
     for (const record of batch) {
@@ -157,7 +187,7 @@ export async function recalcPricing(db: Database.Database, options: RecalcOption
     return batch.length
   })
 
-  const total = (db.prepare('SELECT COUNT(*) AS total FROM records').get() as { total: number }).total
+  const total = (db.prepare(`SELECT COUNT(*) AS total FROM records ${baseWhere}`).get(filterParams) as { total: number }).total
   const progress = (): RecalcProgress => ({ total, processed, updatedCount, skippedCount, syncedUpdatedCount })
 
   onProgress?.(progress())
@@ -167,4 +197,12 @@ export async function recalcPricing(db: Database.Database, options: RecalcOption
   }
 
   return { updatedCount, skippedCount, syncedUpdatedCount }
+}
+
+/** Incrementally price records whose cost is currently `'unknown'`. */
+export function recalcUnknownCosts(
+  db: Database.Database,
+  options: Omit<RecalcOptions, 'onlyUnknown'> = {},
+): Promise<RecalcResult> {
+  return recalcPricing(db, { ...options, onlyUnknown: true })
 }

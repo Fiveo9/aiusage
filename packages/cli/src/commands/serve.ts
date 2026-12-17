@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { createApiServer } from '../api/server.js'
 import { dashboardHost } from '../api/trust.js'
 import { getDashboardPassword } from '../auth.js'
-import { importConfigPriceOverrides, loadPricingRuntime } from '../pricing-registry.js'
+import { createAutoPricingSync, importConfigPriceOverrides, loadPricingRuntime } from '../pricing-registry.js'
+import { recalcUnknownCosts } from './recalc.js'
 import { runParse } from './parse.js'
 import { runSync } from './sync.js'
 import { cleanOldData } from './clean.js'
@@ -92,6 +93,16 @@ export function serve(options: ServeOptions): void {
     }
   }
 
+  const currentDeviceInstanceId = getState(AIUSAGE_DIR)?.deviceInstanceId
+
+  const autoPricingSync = createAutoPricingSync({
+    db: options.db,
+    loadConfig,
+    runDbWrite,
+    currentDeviceInstanceId,
+    recalcUnknown: recalcUnknownCosts,
+  })
+
   const syncRuntime = new SyncRuntimeController({
     runSync: (runtimeOptions) => runDbWrite(async () => {
       await runParse(options.db)
@@ -108,11 +119,12 @@ export function serve(options: ServeOptions): void {
     runCleanup: (db, retentionDays) => runDbWrite(() => cleanOldData(db, retentionDays)),
     runSync: () => syncRuntime.start(),
     onSyncScheduleChanged: (ts) => syncRuntime.setNextSyncAt(ts),
+    runPricingSync: () => autoPricingSync.syncIfStale(),
   })
   runtimeSettings.start()
 
   const apiServer = createApiServer(options.db, {
-    currentDeviceInstanceId: getState(AIUSAGE_DIR)?.deviceInstanceId,
+    currentDeviceInstanceId,
     onRefresh: () => runParse(options.db),
     onSyncStart: () => syncRuntime.start(),
     getSyncStatus: () => syncRuntime.getStatus(),
@@ -203,6 +215,23 @@ export function serve(options: ServeOptions): void {
         for (const warning of result.warnings) {
           console.warn(`[serve] warning: ${warning}`)
         }
+        void autoPricingSync.syncIfStale().then(async (syncResult) => {
+          if (syncResult.synced) {
+            console.log(`[serve] auto-synced pricing: ${syncResult.summary?.added ?? 0} added, ${syncResult.summary?.updated ?? 0} updated, ${syncResult.recalc?.updatedCount ?? 0} unknown record(s) repriced.`)
+            return
+          }
+          if (syncResult.reason === 'error') {
+            console.warn(`[serve] auto pricing sync skipped (${syncResult.error})`)
+          }
+          if (syncResult.reason !== 'in_flight') {
+            const repriced = await runDbWrite(() => recalcUnknownCosts(options.db, { currentDeviceInstanceId }))
+            if (repriced.updatedCount > 0) {
+              console.log(`[serve] repriced ${repriced.updatedCount} unknown record(s).`)
+            }
+          }
+        }).catch((err) => {
+          console.warn('[serve] auto pricing automation failed:', err)
+        })
       }).catch((err) => {
         console.error('[serve] initial parse failed:', err)
       })

@@ -211,6 +211,7 @@ export function createConfigSyncRoutes(services: ApiServices) {
         retentionDays: rest.retentionDays ?? null,
         sync: publicSyncConfig(rest.sync),
         syncInterval: rest.syncInterval ?? null,
+        pricingSyncInterval: rest.pricingSyncInterval ?? null,
         loggedIn: hasCredentials(),
         displayCurrency: rest.displayCurrency ?? 'USD',
         exchangeRate: rest.exchangeRate ?? null,
@@ -356,6 +357,21 @@ export function createConfigSyncRoutes(services: ApiServices) {
               existing.syncInterval = si
             } else {
               delete existing.syncInterval
+            }
+          }
+          if ('pricingSyncInterval' in update) {
+            const rawPricing = update.pricingSyncInterval
+            if (rawPricing === 0 || rawPricing === '0' || rawPricing === false) {
+              existing.pricingSyncInterval = 0
+            } else if (rawPricing == null || rawPricing === '') {
+              delete existing.pricingSyncInterval
+            } else {
+              const value = typeof rawPricing === 'number' || typeof rawPricing === 'string' ? Number(rawPricing) : NaN
+              if (!Number.isFinite(value) || value < 60000 || value > 2147483647) {
+                json(res, { error: { code: 'INVALID_INTERVAL', message: 'pricingSyncInterval must be 0 or a number of milliseconds between 60000 and 2147483647' } }, 400)
+                return false
+              }
+              existing.pricingSyncInterval = value
             }
           }
 

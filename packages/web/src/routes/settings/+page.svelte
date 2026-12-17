@@ -16,7 +16,7 @@
 
   // Unified form state for General + Data + Currency
   let general = {
-    device: '', weekStart: 1, refreshInterval: '',
+    device: '', weekStart: 1, refreshInterval: '', pricingSyncInterval: '',
     retentionDays: '',
     displayCurrency: 'USD', exchangeRate: '',
   }
@@ -273,6 +273,7 @@
         device: cfg.device ?? '',
         weekStart: cfg.weekStart ?? 1,
         refreshInterval: cfg.refreshInterval != null ? String(cfg.refreshInterval) : '',
+        pricingSyncInterval: cfg.pricingSyncInterval != null ? String(cfg.pricingSyncInterval) : '',
         retentionDays: cfg.retentionDays != null ? String(cfg.retentionDays) : '',
         displayCurrency: cfg.displayCurrency || 'USD',
         exchangeRate: cfg.exchangeRate ? (1 / cfg.exchangeRate).toFixed(4) : '',
@@ -384,6 +385,7 @@
         device: general.device || null,
         weekStart: Number(general.weekStart),
         refreshInterval: general.refreshInterval ? Number(general.refreshInterval) : null,
+        pricingSyncInterval: general.pricingSyncInterval === '' ? null : Number(general.pricingSyncInterval),
         retentionDays: general.retentionDays ? Number(general.retentionDays) : null,
         displayCurrency: general.displayCurrency,
         exchangeRate: internalRate,
@@ -668,6 +670,20 @@
         <div class="field">
           <label class="field-label" for="field-refresh-interval">{$t('settings.refreshInterval')}</label>
           <input id="field-refresh-interval" type="number" bind:value={general.refreshInterval} class="field-input" placeholder="e.g. 30000" min="1000" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="field-pricing-sync-interval">{$t('settings.pricingSyncInterval')}</label>
+          <select id="field-pricing-sync-interval" bind:value={general.pricingSyncInterval} class="field-input">
+            <option value="">{$t('settings.pricingSyncDefault')}</option>
+            <option value="43200000">{$t('settings.pricingSync12h')}</option>
+            <option value="86400000">{$t('settings.pricingSync24h')}</option>
+            <option value="604800000">{$t('settings.pricingSync7d')}</option>
+            <option value="0">{$t('settings.pricingSyncOff')}</option>
+            {#if general.pricingSyncInterval && !['43200000', '86400000', '604800000', '0'].includes(general.pricingSyncInterval)}
+              <option value={general.pricingSyncInterval}>{Math.round(Number(general.pricingSyncInterval) / 60000)} {$t('settings.syncMinutes')}</option>
+            {/if}
+          </select>
+          <div class="field-hint">{$t('settings.pricingSyncIntervalHint')}</div>
         </div>
         <div class="field">
           <label class="field-label" for="field-retention-days">{$t('settings.retentionDays')}</label>

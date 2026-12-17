@@ -96,4 +96,11 @@ describe('pricing recalculation prompt state', () => {
     expect(waitSource).toContain('applyRecalcStatus(status)')
     expect(waitSource).toContain('if (!isActiveRecalcStatus(status)) return')
   })
+
+  it('guards null aliasKey in aliasActionDisabled and passes reactive prefix/busy state', () => {
+    const source = getSyncFunctionSource('aliasActionDisabled')
+    expect(source).toContain('binding.aliasKey != null && unbindingAlias === binding.aliasKey')
+    expect(source).not.toContain('|| unbindingAlias === binding.aliasKey')
+    expect(pricingPageSource).toContain('disabled={aliasActionDisabled(alias, binding, aliasModelKey, matchMode, matchPattern, aliasBusy)}')
+  })
 })

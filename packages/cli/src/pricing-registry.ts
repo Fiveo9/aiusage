@@ -19,7 +19,7 @@ const LITELLM_PRICING_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/m
 export const LITELLM_PRICING_MIRROR_URL = 'https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json'
 export const DEFAULT_PRICING_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000
 export const PRICING_SYNC_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
-const PRICING_FETCH_TIMEOUT_MS = 20_000
+const PRICING_FETCH_TIMEOUT_MS = 30_000
 
 interface ModelPriceRow {
   model_key: string
@@ -119,9 +119,12 @@ export interface PricingAliasTarget {
 export interface PricingAliasBinding {
   alias: string
   modelKey: string
+  matchType: 'exact' | 'prefix'
   origin: 'builtin' | 'user'
   source: string
 }
+
+export type PricingSuggestionReason = 'similar_name' | 'family_sibling' | 'free_model'
 
 export interface PricingLocalModelBinding {
   model: string
@@ -130,9 +133,14 @@ export interface PricingLocalModelBinding {
   priceOrigin: 'builtin' | 'user' | null
   source: string | null
   matchType: 'alias' | 'exact' | 'prefix' | null
+  aliasKey: string | null
+  aliasMatchType: 'exact' | 'prefix' | null
   bindingType: 'automatic' | 'manual' | 'custom' | 'none'
   hasManualBinding: boolean
   hasPrice: boolean
+  suggestedModelKey: string | null
+  suggestedProvider: string | null
+  suggestionReason: PricingSuggestionReason | null
 }
 
 function rowToPrice(row: Pick<ModelPriceRow, 'input' | 'output' | 'cache_read' | 'cache_write' | 'currency'>): PriceEntry {
@@ -334,10 +342,16 @@ export function resetUserPriceToSynced(db: Database.Database, modelKey: string):
   )
 }
 
-export function setUserPricingAlias(db: Database.Database, alias: string, modelKey: string): void {
+export function setUserPricingAlias(
+  db: Database.Database,
+  alias: string,
+  modelKey: string,
+  matchType: 'exact' | 'prefix' = 'exact',
+): void {
   const aliasKey = alias.trim()
   const targetKey = modelKey.trim()
   if (!aliasKey || !targetKey) throw new Error('alias and modelKey required')
+  if (matchType !== 'exact' && matchType !== 'prefix') throw new Error('matchType must be exact or prefix')
 
   const target = db.prepare(`
     SELECT provider
@@ -349,17 +363,17 @@ export function setUserPricingAlias(db: Database.Database, alias: string, modelK
   const now = Date.now()
   db.prepare(`
     INSERT INTO model_price_aliases (alias, model_key, match_type, provider, priority, source, origin, enabled, created_at, updated_at)
-    VALUES (?, ?, 'exact', ?, 200, 'manual', 'user', 1, ?, ?)
+    VALUES (?, ?, ?, ?, 200, 'manual', 'user', 1, ?, ?)
     ON CONFLICT(alias) DO UPDATE SET
       model_key = excluded.model_key,
-      match_type = 'exact',
+      match_type = excluded.match_type,
       provider = excluded.provider,
       priority = excluded.priority,
       source = 'manual',
       origin = 'user',
       enabled = 1,
       updated_at = excluded.updated_at
-  `).run(aliasKey, targetKey, target.provider ?? '', now, now)
+  `).run(aliasKey, targetKey, matchType, target.provider ?? '', now, now)
 }
 
 export function removeUserPricingAlias(db: Database.Database, alias: string): void {
@@ -589,7 +603,13 @@ async function fetchPricingJson(url: string): Promise<Record<string, LitellmEntr
 
 export async function fetchLitellmPricing(): Promise<Record<string, LitellmEntry>> {
   const customUrl = process.env.AIUSAGE_PRICING_URL?.trim()
-  const urls = customUrl ? [customUrl] : [LITELLM_PRICING_URL, LITELLM_PRICING_MIRROR_URL]
+  return fetchPricingJson(customUrl || LITELLM_PRICING_URL)
+}
+
+export async function fetchLitellmPricingWithFallback(): Promise<Record<string, LitellmEntry>> {
+  const customUrl = process.env.AIUSAGE_PRICING_URL?.trim()
+  if (customUrl) return fetchPricingJson(customUrl)
+  const urls = [LITELLM_PRICING_URL, LITELLM_PRICING_MIRROR_URL]
   let lastError: unknown
   for (const url of urls) {
     try {
@@ -642,7 +662,7 @@ export function createAutoPricingSync(options: AutoPricingSyncOptions) {
     currentDeviceInstanceId,
     cooldownMs = PRICING_SYNC_FAILURE_COOLDOWN_MS,
     now = () => Date.now(),
-    fetchPricing = fetchLitellmPricing,
+    fetchPricing = fetchLitellmPricingWithFallback,
     recalcUnknown,
   } = options
 
@@ -998,6 +1018,95 @@ export function listPricingAliasTargets(db: Database.Database, snapshot?: Pricin
   }))
 }
 
+function modelTailLower(name: string): string {
+  const slash = name.lastIndexOf('/')
+  return (slash >= 0 ? name.slice(slash + 1) : name).trim().toLowerCase()
+}
+
+function tokenizeModelName(name: string): string[] {
+  return name.split(/[-_.:]+/).filter(Boolean)
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length)
+  let index = 0
+  while (index < limit && a[index] === b[index]) index++
+  return index
+}
+
+/** Suggest a likely pricing target (or explicit free marker) for an unresolved model. */
+export function suggestPricingTarget(
+  model: string,
+  rows: ReadonlyArray<Pick<ModelPriceRow, 'model_key' | 'provider'>>,
+): { modelKey: string | null; provider: string | null; reason: PricingSuggestionReason | null } {
+  const tail = modelTailLower(model)
+  if (!tail) return { modelKey: null, provider: null, reason: null }
+  if (/(?:^|[-_.:/])free$/i.test(model.trim()) || /free$/i.test(tail)) {
+    return { modelKey: null, provider: null, reason: 'free_model' }
+  }
+
+  const tokens = tokenizeModelName(tail)
+  const family = tokens[0]
+  if (!family || family.length < 2 || tokens.length < 2) {
+    return { modelKey: null, provider: null, reason: null }
+  }
+  const tokenSet = new Set(tokens)
+  const nums = tokens.filter((token) => /^\d+$/.test(token))
+
+  let best: { modelKey: string; provider: string | null; score: number; sameNumbers: boolean } | null = null
+  for (const row of rows) {
+    const candTail = modelTailLower(row.model_key)
+    const candTokens = tokenizeModelName(candTail)
+    if (candTokens[0] !== family) continue
+
+    const candSet = new Set(candTokens)
+    let intersection = 0
+    for (const token of tokenSet) if (candSet.has(token)) intersection++
+    const union = tokenSet.size + candSet.size - intersection
+    if (union === 0) continue
+
+    const jaccard = intersection / union
+    const prefixRatio = commonPrefixLength(tail, candTail) / Math.max(tail.length, candTail.length)
+    const candNums = candTokens.filter((token) => /^\d+$/.test(token))
+    const majorMatch = nums.length > 0 && candNums.length > 0 && nums[0] === candNums[0] ? 0.15 : 0
+    const canonicalBonus = row.model_key.includes('/') ? 0 : 0.05
+    const score = 0.55 * jaccard + 0.35 * prefixRatio + majorMatch + canonicalBonus
+    if (score < 0.55) continue
+
+    const sameNumbers = nums.length === candNums.length && nums.every((n, i) => n === candNums[i])
+    if (!best || score > best.score + 1e-9 || (Math.abs(score - best.score) <= 1e-9 && binaryCompare(row.model_key, best.modelKey) < 0)) {
+      best = {
+        modelKey: row.model_key,
+        provider: row.provider || null,
+        score,
+        sameNumbers,
+      }
+    }
+  }
+
+  if (!best) return { modelKey: null, provider: null, reason: null }
+  return {
+    modelKey: best.modelKey,
+    provider: best.provider,
+    reason: best.sameNumbers ? 'similar_name' : 'family_sibling',
+  }
+}
+
+/** Return stored `records.model` names affected by a price key or alias rule. */
+export function getAffectedModelsForAlias(
+  db: Database.Database,
+  alias: string,
+  matchType: 'exact' | 'prefix' = 'exact',
+): string[] {
+  const key = alias.trim()
+  if (!key) return []
+  const models = db.prepare("SELECT DISTINCT model FROM records WHERE model != 'unknown' ORDER BY model ASC").all() as Array<{ model: string }>
+  const exactTable = { [key]: true }
+  const prefixTable = matchType === 'prefix' ? exactTable : Object.create(null)
+  const matcher = compileModelPriceMatcher(exactTable, prefixTable)
+  return models.filter(({ model }) => matcher(model) != null).map(({ model }) => model)
+}
+
 export function listLocalModelBindings(db: Database.Database, snapshot?: PricingSnapshot): PricingLocalModelBinding[] {
   if (snapshot?.localBindings) return snapshot.localBindings
   const rows = db.prepare("SELECT DISTINCT model FROM records WHERE model != 'unknown' ORDER BY model ASC").all() as Array<{ model: string }>
@@ -1005,7 +1114,25 @@ export function listLocalModelBindings(db: Database.Database, snapshot?: Pricing
   const matcher = snapshot?.matcher ?? compileModelPriceMatcher(tables.exact, tables.prefix)
   const bindings = rows.map(({ model }): PricingLocalModelBinding => {
     const match = matcher(model)
-    if (!match) return { model, modelKey: null, origin: null, priceOrigin: null, source: null, matchType: null, bindingType: 'none', hasManualBinding: false, hasPrice: false }
+    if (!match) {
+      const suggestion = suggestPricingTarget(model, tables.rows)
+      return {
+        model,
+        modelKey: null,
+        origin: null,
+        priceOrigin: null,
+        source: null,
+        matchType: null,
+        aliasKey: null,
+        aliasMatchType: null,
+        bindingType: 'none',
+        hasManualBinding: false,
+        hasPrice: false,
+        suggestedModelKey: suggestion.modelKey,
+        suggestedProvider: suggestion.provider,
+        suggestionReason: suggestion.reason,
+      }
+    }
     const { row, alias } = match.entry
     const configuredAlias = alias ?? (match.matchType === 'exact' ? tables.aliases.get(match.key) : undefined)
     const hasManualBinding = !!configuredAlias && configuredAlias.origin === 'user' && configuredAlias.alias !== configuredAlias.model_key
@@ -1016,9 +1143,14 @@ export function listLocalModelBindings(db: Database.Database, snapshot?: Pricing
       priceOrigin: row.origin,
       source: alias?.source ?? row.source,
       matchType: alias && alias.alias !== alias.model_key ? 'alias' : match.matchType,
+      aliasKey: configuredAlias?.alias ?? null,
+      aliasMatchType: configuredAlias?.match_type ?? null,
       bindingType: row.origin === 'user' ? 'custom' : hasManualBinding ? 'manual' : 'automatic',
       hasManualBinding,
       hasPrice: true,
+      suggestedModelKey: null,
+      suggestedProvider: null,
+      suggestionReason: null,
     }
   })
   if (snapshot) snapshot.localBindings = bindings
@@ -1039,9 +1171,9 @@ export function dryRunLocalModels(db: Database.Database): PricingSyncSummary['dr
 
 export function getUserAliasBindings(db: Database.Database, snapshot?: PricingSnapshot): PricingAliasBinding[] {
   if (snapshot) return snapshot.tables.aliasRows.filter(row => row.origin === 'user').sort((a, b) => binaryCompare(a.alias, b.alias))
-    .map(row => ({ alias: row.alias, modelKey: row.model_key, origin: row.origin, source: row.source }))
+    .map(row => ({ alias: row.alias, modelKey: row.model_key, matchType: row.match_type, origin: row.origin, source: row.source }))
   return db.prepare(`
-    SELECT alias, model_key AS modelKey, origin, source
+    SELECT alias, model_key AS modelKey, match_type AS matchType, origin, source
     FROM model_price_aliases
     WHERE origin = 'user' AND enabled = 1
     ORDER BY alias ASC

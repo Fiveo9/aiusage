@@ -31,7 +31,7 @@ import { recalcPricing, recalcUnknownCosts } from '../src/commands/recalc.js'
 import {
   LITELLM_PRICING_MIRROR_URL,
   createAutoPricingSync,
-  fetchLitellmPricing,
+  fetchLitellmPricingWithFallback,
   getLastPricingSyncedAt,
   hasSyncedLitellmPrices,
 } from '../src/pricing-registry.js'
@@ -133,7 +133,7 @@ describe('Layer 2 pricing automation', () => {
     expect(db.prepare('SELECT cost, cost_source FROM records WHERE id = ?').get('r2')).toEqual({ cost: 0, cost_source: 'unknown' })
   })
 
-  it('fetchLitellmPricing falls back to jsDelivr mirror on primary failure and respects AIUSAGE_PRICING_URL', async () => {
+  it('fetchLitellmPricingWithFallback falls back to jsDelivr mirror on primary failure and respects AIUSAGE_PRICING_URL', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === LITELLM_PRICING_MIRROR_URL) {
         return new Response(JSON.stringify({ 'm-mirror': { litellm_provider: 'openai', mode: 'chat', input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 } }), { status: 200 })
@@ -142,7 +142,7 @@ describe('Layer 2 pricing automation', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    const mirrored = await fetchLitellmPricing()
+    const mirrored = await fetchLitellmPricingWithFallback()
     expect(mirrored['m-mirror']).toBeDefined()
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(fetchMock.mock.calls[1][0]).toBe(LITELLM_PRICING_MIRROR_URL)
@@ -150,7 +150,7 @@ describe('Layer 2 pricing automation', () => {
     fetchMock.mockClear()
     vi.stubEnv('AIUSAGE_PRICING_URL', 'https://custom.example/prices.json')
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ 'm-custom': { litellm_provider: 'openai', mode: 'chat', input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 } }), { status: 200 }))
-    const custom = await fetchLitellmPricing()
+    const custom = await fetchLitellmPricingWithFallback()
     expect(custom['m-custom']).toBeDefined()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0][0]).toBe('https://custom.example/prices.json')

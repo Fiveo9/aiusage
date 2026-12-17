@@ -197,12 +197,18 @@ export async function deletePricing(model) {
 /**
 * @param {any} alias
 * @param {any} modelKey
+* @param {{ matchType?: 'exact' | 'prefix', autoRecalc?: boolean }} [options]
 */
-export async function bindPricingAlias(alias, modelKey) {
+export async function bindPricingAlias(alias, modelKey, options = {}) {
   const response = await fetch('/api/pricing/alias', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ alias, modelKey }),
+    body: JSON.stringify({
+      alias,
+      modelKey,
+      ...(options?.matchType ? { matchType: options.matchType } : {}),
+      ...(options?.autoRecalc ? { autoRecalc: true } : {}),
+    }),
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({ error: { message: 'API error' } }))
@@ -213,9 +219,10 @@ export async function bindPricingAlias(alias, modelKey) {
 
 /**
 * @param {string | number | boolean} alias
+* @param {{ autoRecalc?: boolean }} [options]
 */
-export async function unbindPricingAlias(alias) {
-  const response = await fetch(`/api/pricing/alias?alias=${encodeURIComponent(alias)}`, { method: 'DELETE' })
+export async function unbindPricingAlias(alias, options = {}) {
+  const response = await fetch(`/api/pricing/alias?alias=${encodeURIComponent(alias)}${options?.autoRecalc ? '&recalc=1' : ''}`, { method: 'DELETE' })
   if (!response.ok) {
     const error = await response.json().catch(() => ({ error: { message: 'API error' } }))
     throw new Error(error.error?.message || `HTTP ${response.status}`)

@@ -19,16 +19,23 @@
   let syncSummary = null
   let registry = null
   let targets = []
+  let aliasBindings = []
   let localBindings = []
   let aliasSelections = {}
   let aliasQueries = {}
+  let aliasMatchModes = {}
+  let aliasPatterns = {}
   let modelSearch = ''
   let aliasPanelExpanded = false
   let autoBindingsExpanded = false
   let manualBindingsExpanded = false
+  let aliasDefaultsInitialized = false
   let openAliasSearch = null
   let bindingAlias = null
   let unbindingAlias = null
+  let markingFree = null
+  let instantRecalcMessage = ''
+  let instantRecalcTimer = null
   let needsRecalc = false
   let needsRecalcSince = null
   let activeRecalcStartedAt = null
@@ -50,6 +57,7 @@
     beginLoad()
     recalcWaitToken += 1
     if (doneTimer) clearTimeout(doneTimer)
+    if (instantRecalcTimer) clearTimeout(instantRecalcTimer)
     if (recalcTimer) clearInterval(recalcTimer)
     if (recalcRefreshTimer) clearTimeout(recalcRefreshTimer)
     for (const timer of uiTimers) clearTimeout(timer)
@@ -75,6 +83,7 @@
       models = data.models || []
       registry = data.registry || null
       targets = data.targets || []
+      aliasBindings = data.aliasBindings || []
       localBindings = data.localBindings || []
       const nextSelections = {}
       const nextQueries = {}
@@ -86,6 +95,10 @@
       }
       aliasSelections = nextSelections
       aliasQueries = nextQueries
+      if (!aliasDefaultsInitialized && (registry?.unresolvedLocalModels?.length ?? 0) > 0) {
+        aliasDefaultsInitialized = true
+        manualBindingsExpanded = true
+      }
       if (!localBindings.length) aliasPanelExpanded = false
     } catch (e) {
       if (!disposed && isLatest()) error = e instanceof Error ? e.message : 'Failed to load'
@@ -360,18 +373,54 @@
     }
   }
 
-  async function bindAlias(alias, selectedModelKey = resolvedAliasModelKey(alias)) {
+  function showInstantRecalc(count) {
+    if (disposed) return
+    if (instantRecalcTimer) clearTimeout(instantRecalcTimer)
+    instantRecalcMessage = $t('pricing.bindingRecalculated').replace('{count}', count ?? 0)
+    recalcStatus.set('done')
+    instantRecalcTimer = setTimeout(() => {
+      if (disposed) return
+      instantRecalcMessage = ''
+      instantRecalcTimer = null
+      if (!needsRecalc) recalcStatus.set('idle')
+    }, 3500)
+  }
+
+  function handleTargetedMutationResult(result) {
+    if (result?.needsRecalc) {
+      applyNeedsRecalcResult(result)
+      return
+    }
+    if (typeof result?.recalcUpdated === 'number') {
+      showInstantRecalc(result.recalcUpdated)
+    }
+  }
+
+  function defaultPrefixPattern(model) {
+    const slash = typeof model === 'string' ? model.lastIndexOf('/') : -1
+    return slash >= 0 ? model.slice(0, slash + 1) : model
+  }
+
+  function setAliasMatchMode(alias, mode) {
+    aliasMatchModes = { ...aliasMatchModes, [alias]: mode }
+    if (mode === 'prefix' && !aliasPatterns[alias]) {
+      aliasPatterns = { ...aliasPatterns, [alias]: defaultPrefixPattern(alias) }
+    }
+  }
+
+  async function bindAlias(alias, selectedModelKey = resolvedAliasModelKey(alias), matchType = aliasMatchModes[alias] || 'exact', aliasPattern = alias) {
     if (disposed) return
     const modelKey = selectedModelKey
-    if (!modelKey) return
+    const pattern = (matchType === 'prefix' ? (aliasPattern ?? defaultPrefixPattern(alias)) : alias).trim()
+    if (!modelKey || !pattern) return
     const target = targets.find((item) => item.model === modelKey)
     try {
       bindingAlias = alias
-      const result = await bindPricingAlias(alias, modelKey)
+      const result = await bindPricingAlias(pattern, modelKey, { matchType, autoRecalc: true })
       if (disposed) return
-      applyNeedsRecalcResult(result)
+      handleTargetedMutationResult(result)
       localBindings = localBindings.map((binding) => binding.model === alias
-        ? { ...binding, modelKey, origin: 'user', source: 'manual', matchType: 'alias', hasPrice: true }
+        ? { ...binding, modelKey, origin: 'user', source: 'manual', matchType: 'alias', aliasKey: pattern, aliasMatchType: matchType, hasPrice: true }
         : binding)
       aliasSelections = { ...aliasSelections, [alias]: modelKey }
       aliasQueries = { ...aliasQueries, [alias]: target ? formatTarget(target) : modelKey }
@@ -386,18 +435,18 @@
     }
   }
 
-  async function unbindAlias(alias) {
-    if (disposed) return
+  async function unbindAlias(aliasKey, rowModel = aliasKey) {
+    if (disposed || !aliasKey) return
     try {
-      unbindingAlias = alias
-      const result = await unbindPricingAlias(alias)
+      unbindingAlias = aliasKey
+      const result = await unbindPricingAlias(aliasKey, { autoRecalc: true })
       if (disposed) return
-      applyNeedsRecalcResult(result)
-      localBindings = localBindings.map((binding) => binding.model === alias
-        ? { ...binding, modelKey: null, origin: null, source: null, matchType: null, hasPrice: false }
+      handleTargetedMutationResult(result)
+      localBindings = localBindings.map((binding) => binding.model === rowModel || binding.aliasKey === aliasKey
+        ? { ...binding, modelKey: null, origin: null, source: null, matchType: null, aliasKey: null, aliasMatchType: null, hasPrice: false }
         : binding)
-      aliasSelections = { ...aliasSelections, [alias]: '' }
-      aliasQueries = { ...aliasQueries, [alias]: '' }
+      aliasSelections = { ...aliasSelections, [rowModel]: '' }
+      aliasQueries = { ...aliasQueries, [rowModel]: '' }
       unbindingAlias = null
       await loadData({ showLoading: false })
     } catch (e) {
@@ -406,6 +455,30 @@
       alert(e.message)
     } finally {
       if (!disposed) unbindingAlias = null
+    }
+  }
+
+  async function markModelFree(alias) {
+    if (disposed) return
+    try {
+      markingFree = alias
+      const result = await updatePricing(alias, {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        currency: 'USD',
+        autoRecalc: true,
+      })
+      if (disposed) return
+      handleTargetedMutationResult(result)
+      await loadData({ showLoading: false })
+    } catch (e) {
+      if (disposed) return
+      recalcStatus.set('idle')
+      alert(e.message)
+    } finally {
+      if (!disposed) markingFree = null
     }
   }
 
@@ -528,15 +601,26 @@
     return Boolean(modelKey && modelKey !== binding.modelKey)
   }
 
-  function aliasActionDisabled(alias, binding, modelKey = resolvedAliasModelKey(alias)) {
-    if (bindingAlias === alias || unbindingAlias === alias) return true
+  function aliasActionDisabled(
+    alias,
+    binding,
+    modelKey = resolvedAliasModelKey(alias),
+    mode = aliasMatchModes[alias] || 'exact',
+    patternValue = aliasPatterns[alias],
+    busy = bindingAlias === alias || unbindingAlias === alias || (binding.aliasKey != null && unbindingAlias === binding.aliasKey) || markingFree === alias,
+  ) {
+    if (busy) return true
     if (!canChangeBinding(binding) || isAutomaticBinding(binding)) return true
     if (isManualAliasBinding(binding) && !hasChangedAliasModelKey(modelKey, binding)) return false
+    if (mode === 'prefix') {
+      const pattern = (patternValue ?? defaultPrefixPattern(alias)).trim()
+      return !modelKey || !pattern
+    }
     return !modelKey || modelKey === binding.modelKey
   }
 
   function aliasActionLabel(alias, binding, modelKey = resolvedAliasModelKey(alias), translate) {
-    if (unbindingAlias === alias) return translate('pricing.unbindingAlias')
+    if (unbindingAlias === alias || (binding.aliasKey != null && unbindingAlias === binding.aliasKey)) return translate('pricing.unbindingAlias')
     if (isManualAliasBinding(binding) && !hasChangedAliasModelKey(modelKey, binding)) return translate('pricing.unbindAlias')
     return bindButtonLabel(alias, modelKey, translate)
   }
@@ -545,9 +629,11 @@
     if (isAutomaticBinding(binding)) return
     if (!canChangeBinding(binding)) return
     if (isManualAliasBinding(binding) && !hasChangedAliasModelKey(modelKey, binding)) {
-      return unbindAlias(alias)
+      return unbindAlias(binding.aliasKey || alias, alias)
     }
-    return bindAlias(alias, modelKey)
+    const mode = aliasMatchModes[alias] || 'exact'
+    const pattern = mode === 'prefix' ? (aliasPatterns[alias] ?? defaultPrefixPattern(alias)) : alias
+    return bindAlias(alias, modelKey, mode, pattern)
   }
 
   function bindButtonLabel(alias, modelKey = resolvedAliasModelKey(alias), translate) {
@@ -588,6 +674,7 @@
   $: localBindingRows = localBindings || []
   $: automaticBindingRows = localBindingRows.filter((binding) => isAutomaticBinding(binding))
   $: manualBindingRows = localBindingRows.filter((binding) => !isAutomaticBinding(binding))
+  $: prefixRuleBindings = (aliasBindings || []).filter((binding) => binding.matchType === 'prefix')
   $: visibleModels = models.filter((model) => modelMatchesSearch(model, modelSearch))
   $: showUnresolvedPanel = !pricingRegistryEmpty && localBindingRows.length > 0 && targets.length > 0
   $: {
@@ -632,6 +719,13 @@
 <div class="header-row">
   <h1 class="page-title">{$t('pricing.title')}</h1>
   <div class="header-right">
+    {#if registry}
+      <span class="last-synced-badge">
+        {registry.lastSyncedAt
+          ? `${$t('pricing.lastSynced')}: ${new Date(registry.lastSyncedAt).toLocaleString()}`
+          : $t('pricing.neverSynced')}
+      </span>
+    {/if}
     <button class="btn-sm primary" on:click={startRecalcCosts} disabled={recalcActive || pricingRegistryEmpty}>
       {recalcActive ? $t('pricing.costsUpdating') : $t('pricing.recalc')}
     </button>
@@ -647,6 +741,10 @@
 
 {#if syncSummaryText}
   <div class="sync-summary">{syncSummaryText}</div>
+{/if}
+
+{#if instantRecalcMessage}
+  <div class="instant-recalc-banner" role="status">{instantRecalcMessage}</div>
 {/if}
 
 {#if showRecalcPanel}
@@ -764,10 +862,55 @@
                   {@const aliasQuery = aliasQueries[alias] ?? selectedAliasLabel(alias)}
                   {@const aliasModelKey = resolveAliasModelKey(aliasSelected, aliasQuery)}
                   {@const aliasChanged = hasChangedAliasModelKey(aliasModelKey, binding)}
+                  {@const matchMode = aliasMatchModes[alias] || 'exact'}
+                  {@const matchPattern = aliasPatterns[alias] ?? defaultPrefixPattern(alias)}
+                  {@const aliasUnbinding = unbindingAlias === alias || (binding.aliasKey != null && unbindingAlias === binding.aliasKey)}
+                  {@const aliasBusy = bindingAlias === alias || aliasUnbinding || markingFree === alias}
                   <div class="alias-row">
                     <div class="alias-meta">
-                      <span class="alias-model mono">{alias}</span>
+                      <div class="alias-model-line">
+                        <span class="alias-model mono">{alias}</span>
+                        {#if binding.aliasMatchType === 'prefix' && binding.aliasKey}
+                          <span class="rule-pill mono">{$t('pricing.prefixRule')}: {binding.aliasKey}</span>
+                        {/if}
+                      </div>
                       <span class="alias-state" class:unresolved={!binding.hasPrice}>{bindingLabel(binding, $t)}</span>
+                      {#if !binding.hasPrice && binding.suggestedModelKey}
+                        <div class="suggestion-row">
+                          <span class="suggestion-label">{$t('pricing.suggestedTarget')}:</span>
+                          <span class="suggestion-target mono">{binding.suggestedModelKey}</span>
+                          <button
+                            type="button"
+                            class="btn-xs accept"
+                            disabled={bindingAlias === alias}
+                            on:click={() => bindAlias(alias, binding.suggestedModelKey, 'exact', alias)}
+                          >
+                            {$t('pricing.acceptSuggestion')}
+                          </button>
+                        </div>
+                      {/if}
+                      {#if !binding.hasPrice}
+                        <div class="alias-mode-row">
+                          <div class="mode-toggle" role="group">
+                            <button type="button" class="mode-btn" class:active={matchMode === 'exact'} on:click={() => setAliasMatchMode(alias, 'exact')}>
+                              {$t('pricing.matchExact')}
+                            </button>
+                            <button type="button" class="mode-btn" class:active={matchMode === 'prefix'} on:click={() => setAliasMatchMode(alias, 'prefix')}>
+                              {$t('pricing.matchPrefix')}
+                            </button>
+                          </div>
+                          {#if matchMode === 'prefix'}
+                            <input
+                              class="prefix-pattern-input mono"
+                              value={aliasPatterns[alias] ?? defaultPrefixPattern(alias)}
+                              placeholder={$t('pricing.prefixPatternPlaceholder')}
+                              on:input={(event) => {
+                                aliasPatterns = { ...aliasPatterns, [alias]: event.currentTarget.value }
+                              }}
+                            />
+                          {/if}
+                        </div>
+                      {/if}
                     </div>
                     <div class="alias-combobox">
                       <input
@@ -799,14 +942,51 @@
                     </div>
                     {#if canChangeBinding(binding)}
                       <div class="alias-actions">
-                        <button class="btn-sm" class:save={!isManualAliasBinding(binding) || aliasChanged} class:reset={isManualAliasBinding(binding) && !aliasChanged} on:click={() => runAliasAction(alias, binding, aliasModelKey)} disabled={aliasActionDisabled(alias, binding, aliasModelKey)}>
-                          {aliasActionLabel(alias, binding, aliasModelKey, $t)}
+                        <button class="btn-sm" class:save={!isManualAliasBinding(binding) || aliasChanged} class:reset={isManualAliasBinding(binding) && !aliasChanged} on:click={() => runAliasAction(alias, binding, aliasModelKey)} disabled={aliasActionDisabled(alias, binding, aliasModelKey, matchMode, matchPattern, aliasBusy)}>
+                          {aliasUnbinding ? $t('pricing.unbindingAlias') : bindingAlias === alias ? $t('pricing.bindingAlias') : aliasActionLabel(alias, binding, aliasModelKey, $t)}
                         </button>
+                        {#if !binding.hasPrice}
+                          <button
+                            type="button"
+                            class="btn-sm"
+                            class:free-highlight={binding.suggestionReason === 'free_model'}
+                            disabled={markingFree === alias || bindingAlias === alias}
+                            on:click={() => markModelFree(alias)}
+                          >
+                            {markingFree === alias ? $t('pricing.markingFree') : $t('pricing.markFree')}
+                          </button>
+                        {/if}
                       </div>
                     {/if}
                   </div>
                 {/each}
               {/if}
+            </div>
+          {/if}
+          {#if prefixRuleBindings.length}
+            <div class="alias-section">
+              <div class="alias-section-head">
+                <h3>{$t('pricing.prefixRulesTitle')}</h3>
+                <span class="numeric">{prefixRuleBindings.length}</span>
+              </div>
+              {#each prefixRuleBindings as rule (rule.alias)}
+                <div class="alias-row prefix-rule-row">
+                  <div class="alias-meta">
+                    <span class="alias-model mono">{rule.alias}*</span>
+                    <span class="alias-state">{$t('pricing.prefixRule')} → <span class="mono">{rule.modelKey}</span></span>
+                  </div>
+                  <div class="alias-actions">
+                    <button
+                      type="button"
+                      class="btn-sm reset"
+                      disabled={unbindingAlias === rule.alias}
+                      on:click={() => unbindAlias(rule.alias, rule.alias)}
+                    >
+                      {unbindingAlias === rule.alias ? $t('pricing.unbindingAlias') : $t('pricing.unbindAlias')}
+                    </button>
+                  </div>
+                </div>
+              {/each}
             </div>
           {/if}
         </div>
@@ -947,6 +1127,131 @@
     color: var(--text-muted);
     font-size: 0.75rem;
     margin: -0.75rem 0 1rem;
+  }
+  .last-synced-badge {
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 9999px;
+    background: var(--raised);
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+  .instant-recalc-banner {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.45rem 0.8rem;
+    margin: -0.5rem 0 1rem;
+    border-radius: 8px;
+    background: color-mix(in oklch, var(--green) 10%, var(--surface));
+    border: 1px solid color-mix(in oklch, var(--green) 30%, transparent);
+    color: var(--green);
+    font-size: 0.78rem;
+    font-weight: 550;
+  }
+  .alias-model-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .rule-pill {
+    font-size: 0.68rem;
+    padding: 0.1rem 0.4rem;
+    border-radius: 9999px;
+    background: var(--accent-dim);
+    color: var(--accent);
+    border: 1px solid color-mix(in oklch, var(--accent) 25%, transparent);
+  }
+  .suggestion-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-top: 0.2rem;
+    font-size: 0.72rem;
+  }
+  .suggestion-label {
+    color: var(--text-muted);
+  }
+  .suggestion-target {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .btn-xs {
+    font-family: var(--font-sans);
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.12rem 0.45rem;
+    border-radius: 5px;
+    border: 1px solid color-mix(in oklch, var(--accent) 35%, transparent);
+    background: var(--accent-dim);
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .btn-xs:hover:not(:disabled) {
+    background: color-mix(in oklch, var(--accent) 22%, transparent);
+    border-color: var(--accent);
+  }
+  .alias-mode-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.2rem;
+  }
+  .mode-toggle {
+    display: inline-flex;
+    background: var(--raised);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 1px;
+    gap: 1px;
+  }
+  .mode-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 0.68rem;
+    font-weight: 550;
+    padding: 0.15rem 0.45rem;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .mode-btn.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+  .prefix-pattern-input {
+    height: 24px;
+    min-width: 150px;
+    flex: 1;
+    max-width: 240px;
+    padding: 0 0.45rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: var(--raised);
+    color: var(--text);
+    font-size: 0.72rem;
+  }
+  .prefix-pattern-input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  .btn-sm.free-highlight {
+    background: color-mix(in oklch, var(--green) 12%, transparent);
+    border-color: color-mix(in oklch, var(--green) 35%, transparent);
+    color: var(--green);
+    font-weight: 600;
+  }
+  .btn-sm.free-highlight:hover {
+    background: color-mix(in oklch, var(--green) 22%, transparent);
+    border-color: var(--green);
+  }
+  .prefix-rule-row {
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
   /* ── Recalculation Panel ────────────────────────────────── */

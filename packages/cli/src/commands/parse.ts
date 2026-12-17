@@ -28,7 +28,7 @@ import { runParseAntigravity } from './parse-antigravity.js'
 import { cursorTranscriptComposerId, deleteCursorTranscriptEstimates, deleteLocalRecords, hasCursorDatabaseRecord, kiroLogLineId, prefixFingerprint, repairImporterDuplicates, replaceKiroLogLines, replaceSourceRecords, replaceSourceSnapshot } from './importer-duplicates.js'
 import type { ProgressInfo } from '../progress.js'
 import { JsonlFileReader, readJsonlHead } from '../jsonl.js'
-import { backfillSessionTitles, cachedSessionTitles, sessionTitleSignature, titleFromMetadata, type TitleSnapshot, type Titles } from './session-titles.js'
+import { backfillSessionTitles, cachedSessionTitles, claudeTitleEntryFromMetadata, sessionTitleSignature, titleFromMetadata, type TitleSnapshot, type Titles } from './session-titles.js'
 import { antigravityRootDir, readAntigravitySummaryDb, resolveAntigravityCwds } from './antigravity-metadata.js'
 import { NEXT_UPDATED_AT } from '../db/record-version.js'
 
@@ -989,11 +989,12 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         const readOffset = offset > 0 && aggregator.hasState(tool) && !aggregator.restoreState(tool, entry?.parserState, resumeContext)
           ? 0 : offset
         const reader = new JsonlFileReader(filePath, readOffset)
-        const titleStamp = tool === 'claude-code' ? sessionTitleSignature(filePath) : undefined
-        const previousTitleStamp = entry?.ctime === undefined ? undefined : `${entry.size}:${entry.mtime}:${entry.ctime}`
+        const titleStamp = tool === 'claude-code' ? `v2:${sessionTitleSignature(filePath)}` : undefined
+        const previousTitleStamp = entry?.ctime === undefined ? undefined : `v2:${entry.size}:${entry.mtime}:${entry.ctime}`
         const fileTitles: Titles | undefined = titleStamp
           ? readOffset === 0 ? Object.create(null) : cachedSessionTitles(db, filePath, [titleStamp, ...(previousTitleStamp ? [previousTitleStamp] : [])])
           : undefined
+        const customTitleIds = fileTitles ? new Set<string>() : undefined
 
         // Written once the whole file is read, one write per record id. Claude
         // Code logs one line per content block of a message and every line
@@ -1032,8 +1033,21 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           if (!line.trim()) continue
           if (fileTitles) {
             try {
-              const title = titleFromMetadata(tool, JSON.parse(line))
-              if (title) fileTitles[title.id] = title.title
+              const parsed = JSON.parse(line)
+              if (tool === 'claude-code') {
+                const entryTitle = claudeTitleEntryFromMetadata(parsed)
+                if (entryTitle) {
+                  if (entryTitle.kind === 'custom') {
+                    customTitleIds?.add(entryTitle.id)
+                    fileTitles[entryTitle.id] = entryTitle.title
+                  } else if (!customTitleIds?.has(entryTitle.id)) {
+                    fileTitles[entryTitle.id] = entryTitle.title
+                  }
+                }
+              } else {
+                const title = titleFromMetadata(tool, parsed)
+                if (title) fileTitles[title.id] = title.title
+              }
             } catch {}
           }
 
@@ -1143,7 +1157,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           headFingerprint,
           parserState,
         })
-        if (titleStamp && fileTitles && sessionTitleSignature(filePath) === titleStamp) {
+        if (titleStamp && fileTitles && `v2:${sessionTitleSignature(filePath)}` === titleStamp) {
           parsedTitles.set(filePath, { signature: titleStamp, titles: fileTitles })
         }
         wm.save()

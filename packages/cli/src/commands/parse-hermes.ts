@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import type { StatsRecord, ToolCallRecord } from '@aiusage/core'
 import { generateToolCallId, inferProvider, calculateCost, recordIdFor, type RecordIdBuilder } from '@aiusage/core'
 import type { HermesCursor } from '../watermark.js'
+import { normalizeSessionTitle } from './session-titles.js'
 
 export interface HermesImportOptions {
   dbPath: string
@@ -188,6 +189,7 @@ function readHermes(
       cost,
       costSource,
       sessionId: session.id,
+      sessionTitle: normalizeSessionTitle(session.title),
       sourceFile,
       device,
       deviceInstanceId,

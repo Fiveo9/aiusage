@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
-import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runMigrations } from '../../src/db/migrations/index.js'
@@ -8,7 +8,7 @@ import { migrateV19 } from '../../src/db/migrations/v19.js'
 import { insertRecord, getRecordById } from '../../src/db/records.js'
 import { getSyncedRecordById, insertSyncedRecord, mergeSyncedRecordsIntoRecords } from '../../src/db/synced-records.js'
 import { getSessionTitle } from '../../src/db/session-titles.js'
-import { backfillSessionTitles, titleFromMetadata } from '../../src/commands/session-titles.js'
+import { backfillSessionTitles, sessionTitleSignature, titleFromMetadata } from '../../src/commands/session-titles.js'
 import { mapStatsRecordToSyncRecord } from '../../src/sync/mapper.js'
 import { toCloudRecord, fromCloudRecord } from '../../src/sync/cloud-dto.js'
 import { parseSyncRecordLine } from '../../src/sync/manifest.js'
@@ -199,6 +199,95 @@ describe('session API titles', () => {
       expect(detail.session.sessionTitle).toBe('远端标题')
       const projects = await fetchJson('/api/projects/sessions?name=demo&range=all&device=device-a')
       expect(projects.sessions[0].sessionTitle).toBe('本机标题')
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('resolves Claude ai-title with custom-title precedence, v2 cache invalidation, and subagent parent fallback', async () => {
+    const projectDir = join(fixtureDir, 'claude/projects/demo-proj')
+    const parentId = '11111111-1111-4111-8111-111111111111'
+    const parentFile = join(projectDir, `${parentId}.jsonl`)
+    mkdirSync(projectDir, { recursive: true })
+    writeFileSync(parentFile, [
+      { type: 'ai-title', sessionId: parentId, aiTitle: 'AI生成旧标题' },
+      { type: 'custom-title', sessionId: parentId, customTitle: '人工自定义标题' },
+      { type: 'ai-title', sessionId: parentId, aiTitle: 'AI生成新标题' },
+    ].map(row => JSON.stringify(row)).join('\n'))
+
+    const subId = `${projectDir}/11111111-1111-4111-8111-111111111111/subagents/agent-a1`
+    const subFile = join(projectDir, parentId, 'subagents', 'agent-a1.jsonl')
+    mkdirSync(join(projectDir, parentId, 'subagents'), { recursive: true })
+    writeFileSync(subFile, JSON.stringify({ type: 'user', sessionId: parentId, message: { content: 'sub prompt' } }) + '\n')
+
+    const aiOnlyId = '22222222-2222-4222-8222-222222222222'
+    const aiOnlyFile = join(projectDir, `${aiOnlyId}.jsonl`)
+    writeFileSync(aiOnlyFile, [
+      { type: 'ai-title', sessionId: aiOnlyId, aiTitle: '第一版AI标题' },
+      { type: 'ai-title', sessionId: aiOnlyId, aiTitle: '最新AI标题' },
+    ].map(row => JSON.stringify(row)).join('\n'))
+
+    // Simulate legacy pre-v2 empty cache for aiOnlyFile
+    db.prepare('INSERT INTO session_title_sources (source_file, signature, titles_json) VALUES (?, ?, ?)').run(
+      aiOnlyFile,
+      sessionTitleSignature(aiOnlyFile),
+      '{}',
+    )
+
+    insertRecord(db, record({ id: 'p1', tool: 'claude-code', sessionId: parentId, sourceFile: parentFile }))
+    insertRecord(db, record({ id: 's1', tool: 'claude-code', sessionId: subId, sourceFile: subFile, lineOffset: 1 }))
+    insertRecord(db, record({ id: 'a1', tool: 'claude-code', sessionId: aiOnlyId, sourceFile: aiOnlyFile, lineOffset: 2 }))
+
+    expect(await backfillSessionTitles(db, 'device-a')).toBe(3)
+    expect(getRecordById(db, 'p1')?.sessionTitle).toBe('人工自定义标题')
+    expect(getRecordById(db, 's1')?.sessionTitle).toBe('人工自定义标题 (subagent)')
+    expect(getRecordById(db, 'a1')?.sessionTitle).toBe('最新AI标题')
+  })
+
+  it('tie-breaks titles across records and synced_records by (updated_at DESC, id DESC) without scanning activity_session_titles', async () => {
+    const syncBase = mapStatsRecordToSyncRecord(record({ deviceInstanceId: 'device-b' }))
+    insertRecord(db, record({ id: 'abc', sessionId: 's-tie', sessionTitle: '旧本地', updatedAt: 100, ts: 1000, deviceInstanceId: 'device-b', origin: 'synced' }))
+    insertSyncedRecord(db, { ...syncBase, id: 'abcd', sessionKey: 's-tie', sessionTitle: '胜出远端', updatedAt: 100, ts: 1001 })
+    insertRecord(db, record({ id: 'z1', sessionId: 's-time', sessionTitle: '更新时间更大', updatedAt: 200, ts: 2000, deviceInstanceId: 'device-b', origin: 'synced' }))
+    insertSyncedRecord(db, { ...syncBase, id: 'zzzz', sessionKey: 's-time', sessionTitle: '时间更小', updatedAt: 150, ts: 2001 })
+
+    expect(getSessionTitle(db, 's-tie', 'device-b')).toBe('胜出远端')
+    expect(getSessionTitle(db, 's-time', 'device-b')).toBe('更新时间更大')
+
+    const activitySrc = readFileSync(fileURLToPath(new URL('../../src/api/activity.ts', import.meta.url)), 'utf8')
+    const helperSrc = readFileSync(fileURLToPath(new URL('../../src/db/session-titles.ts', import.meta.url)), 'utf8')
+    expect(activitySrc).not.toContain('activity_session_titles')
+    expect(helperSrc).not.toContain('activity_session_titles')
+
+    const plan = db.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT lr.session_title, lr.updated_at, lr.id
+      FROM records lr
+      WHERE lr.session_id = @sessionId AND lr.device_instance_id = @deviceInstanceId AND lr.session_title != ''
+      ORDER BY lr.updated_at DESC, lr.id DESC LIMIT 1
+    `).all({ sessionId: 's-tie', deviceInstanceId: 'device-a' }) as Array<{ detail: string }>
+    expect(plan.some(row => row.detail.includes('idx_records_session_title'))).toBe(true)
+
+    const server = createApiServer(db, { currentDeviceInstanceId: 'device-a' })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = server.address() as { port: number }
+      const fetchJson = async (path: string) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}${path}`)
+        expect(response.status).toBe(200)
+        return response.json()
+      }
+      const list = await fetchJson('/api/sessions?range=all')
+      const byId = new Map(list.sessions.map((s: any) => [s.sessionId, s.sessionTitle]))
+      expect(byId.get('s-tie')).toBe('胜出远端')
+      expect(byId.get('s-time')).toBe('更新时间更大')
+
+      const searchWinner = await fetchJson('/api/sessions?range=all&q=' + encodeURIComponent('胜出远端'))
+      expect(searchWinner.total).toBe(1)
+      expect(searchWinner.sessions[0].sessionTitle).toBe('胜出远端')
+
+      const detail = await fetchJson('/api/sessions/s-tie')
+      expect(detail.session.sessionTitle).toBe('胜出远端')
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }

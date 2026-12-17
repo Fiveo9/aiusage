@@ -15,14 +15,32 @@ export function normalizeSessionTitle(value: unknown): string | undefined {
   return title || undefined
 }
 
-// Only metadata with an explicit title is accepted. Never use prompts, messages,
-// compaction summaries, filenames, or project directories as a session title.
+// Only metadata with an explicit title (or Claude Code's generated `ai-title`) is accepted.
+// Never use prompts, messages, compaction summaries, filenames, or project directories as a session title.
+export function claudeTitleEntryFromMetadata(row: any): { id: string; title: string; kind: 'custom' | 'ai' } | undefined {
+  if (!row || typeof row !== 'object') return undefined
+  const id = row.sessionId
+  if (typeof id !== 'string' || !id) return undefined
+  if (row.type === 'custom-title') {
+    const title = normalizeSessionTitle(row.customTitle)
+    return title ? { id, title, kind: 'custom' } : undefined
+  }
+  if (row.type === 'ai-title') {
+    const title = normalizeSessionTitle(row.aiTitle)
+    return title ? { id, title, kind: 'ai' } : undefined
+  }
+  return undefined
+}
+
 export function titleFromMetadata(tool: string, row: any): { id: string; title: string } | undefined {
   if (!row || typeof row !== 'object') return undefined
-  const id = tool === 'codex' ? row.id : row.sessionId
-  const title = normalizeSessionTitle(tool === 'codex' ? row.thread_name : row.customTitle)
+  if (tool === 'claude-code') {
+    const entry = claudeTitleEntryFromMetadata(row)
+    return entry ? { id: entry.id, title: entry.title } : undefined
+  }
+  const id = row.id
+  const title = normalizeSessionTitle(row.thread_name)
   if (typeof id !== 'string' || !id || !title) return undefined
-  if (tool === 'claude-code' && row.type !== 'custom-title') return undefined
   return { id, title }
 }
 
@@ -39,11 +57,25 @@ function codexIndex(sourceFile: string): string | undefined {
 
 async function readJsonlTitles(file: string, tool: string): Promise<Titles> {
   const titles: Titles = Object.create(null)
+  const customTitleIds = new Set<string>()
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })
   for await (const line of lines) {
     try {
-      const entry = titleFromMetadata(tool, JSON.parse(line))
-      if (entry) titles[entry.id] = entry.title
+      const parsed = JSON.parse(line)
+      if (tool === 'claude-code') {
+        const entry = claudeTitleEntryFromMetadata(parsed)
+        if (entry) {
+          if (entry.kind === 'custom') {
+            customTitleIds.add(entry.id)
+            titles[entry.id] = entry.title
+          } else if (!customTitleIds.has(entry.id)) {
+            titles[entry.id] = entry.title
+          }
+        }
+      } else {
+        const entry = titleFromMetadata(tool, parsed)
+        if (entry) titles[entry.id] = entry.title
+      }
     } catch {
       // An interrupted final line must not hide earlier complete metadata.
     }
@@ -114,11 +146,12 @@ export async function backfillSessionTitles(
   const loaded = new Map<string, Promise<Titles>>()
   const cacheUpdates: Array<[string, string, string]> = []
 
-  function cached(file: string, read: () => Promise<Titles> | Titles, sqlite = false): Promise<Titles> {
-    if (!loaded.has(file)) {
-      loaded.set(file, (async () => {
+  function cached(file: string, read: () => Promise<Titles> | Titles, sqlite = false, signaturePrefix = ''): Promise<Titles> {
+    const cacheKey = `${signaturePrefix}${file}`
+    if (!loaded.has(cacheKey)) {
+      loaded.set(cacheKey, (async () => {
         try {
-          let stamp = sessionTitleSignature(file)
+          let stamp = `${signaturePrefix}${sessionTitleSignature(file)}`
           if (sqlite) {
             try { stamp += `:${sessionTitleSignature(`${file}-wal`)}` } catch { stamp += ':no-wal' }
           }
@@ -126,7 +159,7 @@ export async function backfillSessionTitles(
           if (saved?.signature === stamp) return JSON.parse(saved.titles_json) as Titles
           const shared = preloaded.get(file)
           const titles = shared?.signature === stamp ? shared.titles : await read()
-          let after = sessionTitleSignature(file)
+          let after = `${signaturePrefix}${sessionTitleSignature(file)}`
           if (sqlite) {
             try { after += `:${sessionTitleSignature(`${file}-wal`)}` } catch { after += ':no-wal' }
           }
@@ -141,7 +174,7 @@ export async function backfillSessionTitles(
         }
       })())
     }
-    return loaded.get(file)!
+    return loaded.get(cacheKey)!
   }
 
   const update = db.prepare(`UPDATE records SET session_title = ?, updated_at = ${NEXT_UPDATED_AT}
@@ -159,11 +192,31 @@ export async function backfillSessionTitles(
         title = titles[row.session_id] ?? (uuid ? titles[uuid] : undefined)
       }
     } else if (row.tool === 'claude-code') {
-      const index = join(dirname(row.source_file), 'sessions-index.json')
       const id = basename(row.session_id.replace(/\\/g, '/'))
-      const indexed = (await cached(index, () => readClaudeIndex(index)))[id]
-      const custom = (await cached(row.source_file, () => readJsonlTitles(row.source_file, 'claude-code')))[id]
-      title = custom ?? indexed
+      if (basename(dirname(row.source_file)) === 'subagents') {
+        const parentDir = dirname(dirname(row.source_file))
+        const parentId = basename(parentDir)
+        const projectDir = dirname(parentDir)
+        const ownTitles = await cached(row.source_file, () => readJsonlTitles(row.source_file, 'claude-code'), false, 'v2:')
+        const ownTitle = ownTitles[id] ?? ownTitles[row.session_id]
+        if (ownTitle) {
+          title = ownTitle
+        } else {
+          const index = join(projectDir, 'sessions-index.json')
+          const indexed = existsSync(index) ? (await cached(index, () => readClaudeIndex(index)))[parentId] : undefined
+          const parentFile = join(projectDir, `${parentId}.jsonl`)
+          const parentFromJsonl = existsSync(parentFile)
+            ? (await cached(parentFile, () => readJsonlTitles(parentFile, 'claude-code'), false, 'v2:'))[parentId]
+            : undefined
+          const parentTitle = parentFromJsonl ?? indexed
+          if (parentTitle) title = `${parentTitle} (subagent)`
+        }
+      } else {
+        const index = join(dirname(row.source_file), 'sessions-index.json')
+        const indexed = existsSync(index) ? (await cached(index, () => readClaudeIndex(index)))[id] : undefined
+        const custom = (await cached(row.source_file, () => readJsonlTitles(row.source_file, 'claude-code'), false, 'v2:'))[id]
+        title = custom ?? indexed
+      }
     } else if (row.tool === 'antigravity') {
       const rootDir = antigravityRootDir(row.source_file)
       const summaryDb = join(rootDir, 'conversation_summaries.db')

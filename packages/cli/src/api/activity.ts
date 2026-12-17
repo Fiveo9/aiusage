@@ -1,5 +1,5 @@
 import { extractProject, extractProjectFromCwd } from './project-extraction.js'
-import { getSessionTitle } from '../db/session-titles.js'
+import { getSessionTitle, getSessionTitleFiltered } from '../db/session-titles.js'
 import { json } from './http-helpers.js'
 import { getDateRangeFilter, getToolFilter, classifyToolCall, parseMcpName, getToolTypeFilter, activityPaging, activityDeviceFilter } from './query-helpers.js'
 import type { ApiRouteContext } from './context.js'
@@ -7,7 +7,7 @@ import type { ApiRouteContext } from './context.js'
 export async function handleActivityRoute(context: ApiRouteContext): Promise<boolean> {
   const { services, req, res, url, range, from, to } = context
   const { db, options } = services
-// ── /api/tool-calls ───────────────────────────────────────────
+  // ── /api/tool-calls ───────────────────────────────────────────
   if (url.pathname === '/api/tool-calls' || url.pathname === '/api/tool-calls/events') {
     const device = url.searchParams.get('device')
     const df = activityDeviceFilter(device, options?.currentDeviceInstanceId, 'tc.owner', 'tc.origin')
@@ -195,13 +195,17 @@ export async function handleActivityRoute(context: ApiRouteContext): Promise<boo
 
     const toolCallCount = toolCallRows.length
 
-    const titleRow = db.prepare(`SELECT session_title FROM activity_session_titles
-      WHERE id IN (SELECT id FROM activity_records WHERE session_id = @sessionId ${toolClause} ${deviceClause})
-      ORDER BY updated_at DESC, id DESC LIMIT 1
-    `).get(filterParams) as { session_title: string } | undefined
+    const lrDf = activityDeviceFilter(deviceParam, options?.currentDeviceInstanceId, 'lr.device_instance_id', 'lr.origin')
+    const srDf = activityDeviceFilter(deviceParam, options?.currentDeviceInstanceId, 'sr.device_instance_id', "'synced'")
+    const sessionTitle = getSessionTitleFiltered(db, sessionId, {
+      tool: toolParam || undefined,
+      localWhere: lrDf.where,
+      syncedWhere: srDf.where,
+      params: { ...lrDf.params, ...srDf.params },
+    })
 
     json(res, {
-      session: { ...meta, sessionTitle: titleRow?.session_title, toolCallCount, cwd },
+      session: { ...meta, sessionTitle, toolCallCount, cwd },
       records: records.map(r => ({
         ...r,
         toolCalls: toolCallsByRecord[r.id] ?? [],
@@ -249,30 +253,57 @@ export async function handleActivityRoute(context: ApiRouteContext): Promise<boo
     const recordFilter = `${dr.where} ${df.where} ${tf.where}`
 
     // Resolve the latest title outside the date window, matching the displayed title.
-    // Search session metadata before paging without filtering away its usage records.
-    const grouped = `WITH grouped AS (
+    // When `q` is set, query partial title indexes directly and filter before paging;
+    // otherwise resolve titles only for the paged slice after sorting and counting.
+    const baseGrouped = `WITH grouped AS (
       SELECT r.session_id AS sessionId, r.device_instance_id AS deviceInstanceId,
              r.tool, r.model, MIN(r.ts) AS ts, MAX(r.ts) AS lastTs,
              MAX(r.ts) - MIN(r.ts) AS duration,
              SUM(r.input_tokens) AS inputTokens, SUM(r.output_tokens) AS outputTokens,
              SUM(r.cache_read_tokens) AS cacheReadTokens, SUM(r.cache_write_tokens) AS cacheWriteTokens,
              SUM(r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens + r.thinking_tokens) AS totalTokens,
-             SUM(r.cost) AS cost,
-             (SELECT st.session_title FROM activity_session_titles st
-              WHERE st.session_id = r.session_id AND st.device_instance_id = r.device_instance_id
-                ${tool ? 'AND st.tool = @tool' : ''}
-              ORDER BY st.updated_at DESC, st.id DESC LIMIT 1) AS sessionTitle
+             SUM(r.cost) AS cost${query ? `,
+             (SELECT printf('%020d', CASE WHEN lr.updated_at > 0 THEN lr.updated_at ELSE 0 END) || char(1) || lr.id || char(2) || lr.session_title
+              FROM records lr
+              WHERE lr.session_id = r.session_id AND lr.device_instance_id = r.device_instance_id
+                AND lr.session_title != '' ${tool ? 'AND lr.tool = @tool' : ''}
+              ORDER BY lr.updated_at DESC, lr.id DESC LIMIT 1) AS _localPack,
+             (SELECT printf('%020d', CASE WHEN sr.updated_at > 0 THEN sr.updated_at ELSE 0 END) || char(1) || sr.id || char(2) || sr.session_title
+              FROM synced_records sr
+              WHERE sr.session_key = r.session_id AND sr.device_instance_id = r.device_instance_id
+                AND sr.session_title != '' ${tool ? 'AND sr.tool = @tool' : ''}
+                AND NOT EXISTS (SELECT 1 FROM records r2 WHERE r2.id = sr.id)
+              ORDER BY sr.updated_at DESC, sr.id DESC LIMIT 1) AS _syncedPack` : ''}
       FROM activity_records r WHERE 1=1 ${recordFilter}
       GROUP BY r.device_instance_id, r.session_id
-    ), matched AS (SELECT * FROM grouped
-      ${query ? "WHERE instr(lower(sessionId), lower(@query)) > 0 OR instr(lower(COALESCE(sessionTitle, '')), lower(@query)) > 0" : ''})`
+    )${query ? `, titled AS (
+      SELECT sessionId, deviceInstanceId, tool, model, ts, lastTs, duration,
+             inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, cost,
+             CASE
+               WHEN _pack IS NOT NULL THEN substr(_pack, instr(_pack, char(2)) + 1)
+               ELSE NULL
+             END AS sessionTitle
+      FROM (
+        SELECT grouped.*,
+               CASE
+                 WHEN _localPack IS NULL THEN _syncedPack
+                 WHEN _syncedPack IS NULL THEN _localPack
+                 WHEN _localPack >= _syncedPack THEN _localPack
+                 ELSE _syncedPack
+               END AS _pack
+        FROM grouped
+      )
+    ), matched AS (
+      SELECT * FROM titled
+      WHERE instr(lower(sessionId), lower(@query)) > 0 OR instr(lower(COALESCE(sessionTitle, '')), lower(@query)) > 0
+    )` : ', matched AS (SELECT * FROM grouped)'}`
     if (query) params.query = query
     const order = `${sort === 'cost' ? 's.cost' : sort === 'tokens' ? 's.totalTokens' : 's.lastTs'} DESC, s.sessionId ASC, s.deviceInstanceId ASC`
-    const totalRow = db.prepare(`${grouped} SELECT COUNT(*) AS total FROM matched`).get(params) as { total: number }
+    const totalRow = db.prepare(`${baseGrouped} SELECT COUNT(*) AS total FROM matched`).get(params) as { total: number }
 
     // Aggregate records per session first: joining tool_calls before the SUMs would count
     // a record once per tool call. Tool calls are then counted for the page's sessions only.
-    const sessions = db.prepare(`${grouped}
+    const rawSessions = db.prepare(`${baseGrouped}
       SELECT s.*,
              (
                SELECT COUNT(*)
@@ -283,6 +314,13 @@ export async function handleActivityRoute(context: ApiRouteContext): Promise<boo
       FROM (SELECT * FROM matched s ORDER BY ${order} LIMIT @limit OFFSET @offset) s
       ORDER BY ${order}
     `).all({ ...params, limit: pageSize, offset }) as any[]
+
+    const sessions = query
+      ? rawSessions
+      : rawSessions.map(s => ({
+          ...s,
+          sessionTitle: getSessionTitle(db, s.sessionId, s.deviceInstanceId, tool || undefined) ?? null,
+        }))
 
     json(res, {
       sessions,

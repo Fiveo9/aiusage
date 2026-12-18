@@ -78,6 +78,7 @@ function s3ProxyHandler() {
     connectionTimeout: S3_CONNECTION_TIMEOUT_MS,
     socketTimeout: S3_SOCKET_TIMEOUT_MS,
     requestTimeout: S3_REQUEST_TIMEOUT_MS,
+    throwOnRequestTimeout: true,
   }
   const proxyEnv = resolveS3ProxyEnv()
   if (!proxyEnv) return timeouts
@@ -87,6 +88,32 @@ function s3ProxyHandler() {
     ...timeouts,
     httpAgent: new HttpAgent(agentOptions),
     httpsAgent: new HttpsAgent(agentOptions),
+  }
+}
+
+interface S3ReadableBody {
+  transformToString(encoding: string): Promise<string>
+  destroy?: (err?: Error) => void
+}
+
+async function readBodyWithTimeout(body: S3ReadableBody, timeoutMs: number): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      body.transformToString('utf-8'),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = Object.assign(new Error(`S3 response body timed out after ${timeoutMs} ms.`), {
+            name: 'TimeoutError',
+            code: 'ETIMEDOUT',
+          })
+          try { body.destroy?.(err) } catch {}
+          reject(err)
+        }, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -108,6 +135,7 @@ export class S3SyncBackend {
     if ('httpAgent' in requestHandler) this.ownedAgents.push(requestHandler.httpAgent, requestHandler.httpsAgent)
     this.client = new S3Client({
       region: config.region ?? 'auto',
+      maxAttempts: 5,
       ...(endpoint ? { endpoint, forcePathStyle: true } : {}),
       ...(requestHandler ? { requestHandler } : {}),
       credentials: {
@@ -124,19 +152,24 @@ export class S3SyncBackend {
 
   async readFile(path: string): Promise<string | null> {
     const key = this.getObjectKey(path)
-    try {
-      const command = new GetObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-      })
-      const response = await this.client.send(command)
-      if (!response.Body) throw new Error('S3 GetObject returned no body.')
-      return await response.Body.transformToString('utf-8')
-    } catch (error: any) {
-      if (error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) {
-        return null
+    const maxReads = 3
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const command = new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+        })
+        const response = await this.client.send(command)
+        if (!response.Body) throw new Error('S3 GetObject returned no body.')
+        return await readBodyWithTimeout(response.Body as S3ReadableBody, S3_REQUEST_TIMEOUT_MS)
+      } catch (error: any) {
+        if (error?.name === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404) {
+          return null
+        }
+        const isTimeout = error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT'
+        if (isTimeout && attempt < maxReads) continue
+        throw error
       }
-      throw error
     }
   }
 

@@ -43,7 +43,7 @@ describe('review network deadlines', () => {
   })
   it('keeps S3 connection/request/socket deadlines enabled without a proxy', () => {
     new S3SyncBackend({ bucket: 'synthetic', prefix: '', accessKeyId: 'synthetic-only', secretAccessKey: 'synthetic-only' })
-    expect(aws.config.requestHandler).toMatchObject({ connectionTimeout: 15_000, requestTimeout: 30_000, socketTimeout: 30_000 })
+    expect(aws.config.requestHandler).toMatchObject({ connectionTimeout: 15_000, requestTimeout: 30_000, socketTimeout: 30_000, throwOnRequestTimeout: true })
     expect(aws.config.requestHandler.httpAgent).toBeUndefined()
     expect(aws.config.requestHandler.httpsAgent).toBeUndefined()
   })
@@ -53,7 +53,7 @@ describe('review network deadlines', () => {
     vi.stubEnv('NO_PROXY', 'localhost,127.0.0.1')
     const backend = new S3SyncBackend({ bucket: 'synthetic', prefix: '', accessKeyId: 'synthetic-only', secretAccessKey: 'synthetic-only' })
     const { httpAgent, httpsAgent } = aws.config.requestHandler
-    expect(aws.config.requestHandler).toMatchObject({ connectionTimeout: 15_000, requestTimeout: 30_000, socketTimeout: 30_000 })
+    expect(aws.config.requestHandler).toMatchObject({ connectionTimeout: 15_000, requestTimeout: 30_000, socketTimeout: 30_000, throwOnRequestTimeout: true })
     expect(httpAgent).toBeDefined()
     expect(httpsAgent).toBeDefined()
     const httpDestroy = vi.spyOn(httpAgent, 'destroy')
